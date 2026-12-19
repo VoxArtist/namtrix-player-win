@@ -293,21 +293,27 @@ constexpr size_t kMaxArtworkBytes = 512 * 1024;
 // rather than decoded.
 constexpr size_t kMaxEmbeddedArtworkBytes = 2 * 1024 * 1024;
 
-// The larger side a JPEG's frame header declares, 0 when there is none.
-// Read without decoding, so an oversized image is refused before it costs
-// any memory.
-int jpegSide(const uint8_t* data, size_t size) {
+// The size a JPEG's frame header declares, empty when there is none. Read
+// without decoding, so an oversized image is refused before it costs any
+// memory.
+juce::Rectangle<int> jpegBounds(const uint8_t* data, size_t size) {
   if (size < 2 || data[0] != 0xFF || data[1] != 0xD8)
-    return 0;
+    return {};
   for (size_t i = 2; i + 9 <= size; i += 2 + ((data[i + 2] << 8) | data[i + 3])) {
     if (data[i] != 0xFF)
-      return 0;
+      return {};
     // SOF0-SOF15, minus the three table markers that share the range.
     const uint8_t marker = data[i + 1];
     if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC)
-      return std::max((data[i + 5] << 8) | data[i + 6], (data[i + 7] << 8) | data[i + 8]);
+      return {(data[i + 7] << 8) | data[i + 8], (data[i + 5] << 8) | data[i + 6]};
   }
-  return 0;
+  return {};
+}
+
+// The larger side a JPEG's frame header declares, 0 when there is none.
+int jpegSide(const uint8_t* data, size_t size) {
+  const auto bounds = jpegBounds(data, size);
+  return std::max(bounds.getWidth(), bounds.getHeight());
 }
 
 // An image as artwork: the centre square, at most kArtworkSide px, as a JPEG.
@@ -389,6 +395,17 @@ std::vector<uint8_t> embeddedArtworkJpeg(const nlohmann::json& config) {
       return reject("bad base64");
     if (decoded.getDataSize() > kMaxEmbeddedArtworkBytes)
       return reject("too large");
+
+    // Already artwork (what NAMTRIX and a dropped photo embed: a square JPEG
+    // of at most kArtworkSide px): kept byte for byte. Re-encoding it would
+    // cost quality, and the result would depend on the platform's JPEG
+    // decoder, giving the same picture a different stash name per machine.
+    const auto* raw = static_cast<const uint8_t*>(decoded.getData());
+    const auto bounds = jpegBounds(raw, decoded.getDataSize());
+    if (!bounds.isEmpty() && bounds.getWidth() == bounds.getHeight() &&
+        bounds.getWidth() <= kArtworkSide && decoded.getDataSize() <= kMaxArtworkBytes &&
+        juce::ImageFileFormat::loadFrom(decoded.getData(), decoded.getDataSize()).isValid())
+      return {raw, raw + decoded.getDataSize()};
 
     // Sniffed from the bytes, not trusted from the header.
     juce::MemoryInputStream in(decoded.getData(), decoded.getDataSize(), false);

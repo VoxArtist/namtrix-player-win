@@ -818,6 +818,11 @@ TEST(LocalArtworkTest, EmbeddedJpegIsStashedAndShown) {
     EXPECT_EQ(juce::URL(url).getLocalFile().getFileExtension(), juce::String(".jpg"));
     EXPECT_EQ(firstToneBlock(proc)["tone"]["images"].size(), 0) << "images is catalog artwork only";
     EXPECT_TRUE(sameColour(centreOf(url), colour));
+    // Already a small square JPEG: kept byte for byte, not re-encoded (a
+    // re-encode would depend on the platform's JPEG decoder).
+    juce::MemoryBlock onDisk;
+    ASSERT_TRUE(juce::URL(url).getLocalFile().loadFileAsData(onDisk));
+    EXPECT_EQ(onDisk, encodedSquare(colour, false));
   }
 
   // Named by content: a second load of the same image lands on the same file.
