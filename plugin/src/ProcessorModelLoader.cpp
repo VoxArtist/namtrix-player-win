@@ -1,6 +1,8 @@
 #include "Processor.h"
+#include "AppData.h"
+#include "ContentHash.h"
 #include "json.hpp"
-#include "NAM/wavenet/a2_fast.h"
+#include "NAM/standard/a2/model.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -22,7 +24,7 @@
 // cutoff (kShortIrMaxSeconds) splits every IR into short or long, and that
 // split drives everything downstream:
 //   short: uniform zero-latency engine, -18 dB output pad, 100% default mix
-//   long:  non-uniform engine,           no output pad,     50% default mix
+//   long:  head + threaded tail,         no output pad,     50% default mix
 // The engine choice is always by length (a CPU decision, inaudible). The
 // audible pair (pad, default mix) is by length only when the tone's catalog
 // gear doesn't already say what the IR is; see irIsLongFor.
@@ -44,25 +46,60 @@ constexpr int kShortIrMaxBaseSamples = static_cast<int>(kShortIrMaxSeconds * kCh
 // from the tone's catalog gear and the kernel-length fallback. The gear tag
 // wins where it is unambiguous: a "cab" is a cab however much room tail or
 // trailing noise floor the file carries, and a "space" is a reverb however
-// short (github issue #89: a 389 ms chamber, and a cab whose fade-out dipped
-// under the trim floor just inside the cutoff, both used to flip on length
-// alone and land 18 dB and a mix default apart from their siblings). Every
-// other gear ("pedal", "experimental", untagged local files) genuinely mixes
-// both species, so there the length decides, as before.
+// short (github issue #89: on length alone, a 389 ms chamber and a cab whose
+// fade-out dips under the trim floor just inside the cutoff both land 18 dB
+// and a mix default apart from their siblings). Every other gear ("pedal",
+// "experimental", untagged local files) genuinely mixes both species, so
+// there the length decides.
 bool irIsLongFor(const juce::String& gear, bool longByLength) {
   if (gear.equalsIgnoreCase("cab")) return false;
   if (gear.equalsIgnoreCase("space")) return true;
   return longByLength;
 }
 
-// Long IRs use JUCE's two-stage non-uniform engine (still zero latency):
-// the first kIrNonUniformHeadSamples convolve in partitions of the
-// convolver's prepared block size (irConvolverBlockSizeFor, ChainBlock.h),
-// the tail in partitions of this size, so per-callback CPU stops scaling
+// Long IR tails (IrTail.h) use JUCE's two-stage non-uniform engine:
+// the first kIrNonUniformHeadSamples convolve in kIrTailChunk partitions,
+// the rest in partitions of this size, so per-callback CPU stops scaling
 // linearly with tail length. Bigger head = more per-callback FFT work;
 // smaller = chunkier tail batches. 8192 (~170 ms) is a conventional
 // reverb head size.
 constexpr int kIrNonUniformHeadSamples = 8192;
+
+// The kernel JUCE convolves for Trim::yes, Normalise::no at the base rate (juce_Convolution.cpp).
+juce::AudioBuffer<float> baseRateKernel(const juce::AudioBuffer<float>& file,
+                                        int numChannels,
+                                        double fileSampleRate) {
+  const int numSamples = file.getNumSamples();
+  const auto loud = [](float sample) {
+    return std::abs(sample) >= juce::Decibels::decibelsToGain(-80.0f);
+  };
+  int lead = numSamples, trail = numSamples;
+  for (int ch = 0; ch < numChannels; ++ch) {
+    const float* x = file.getReadPointer(ch);
+    const auto rend = std::make_reverse_iterator(x);
+    lead = std::min(lead, static_cast<int>(std::find_if(x, x + numSamples, loud) - x));
+    trail = std::min(
+        trail, static_cast<int>(std::find_if(rend - numSamples, rend, loud) - (rend - numSamples)));
+  }
+  juce::AudioBuffer<float> kernel(numChannels, std::max(1, numSamples - lead - trail));
+  kernel.clear();
+  if (lead < numSamples)
+    for (int ch = 0; ch < numChannels; ++ch)
+      kernel.copyFrom(ch, 0, file, ch, lead, kernel.getNumSamples());
+  const double ratio = fileSampleRate / kChainBaseSampleRate;
+  if (!juce::approximatelyEqual(fileSampleRate, kChainBaseSampleRate)) {
+    juce::MemoryAudioSource source(kernel, false);
+    juce::ResamplingAudioSource resampler(&source, false, numChannels);
+    const int resampledSize = juce::roundToInt(juce::jmax(1.0, kernel.getNumSamples() / ratio));
+    resampler.setResamplingRatio(ratio);
+    resampler.prepareToPlay(resampledSize, fileSampleRate);
+    juce::AudioBuffer<float> resampled(numChannels, resampledSize);
+    resampler.getNextAudioBlock({&resampled, 0, resampledSize});
+    kernel = std::move(resampled);
+  }
+  kernel.applyGain(static_cast<float>(ratio));
+  return kernel;
+}
 
 // NAM phase-interleaved oversampling eligibility (see NamEngine.h).
 // Phase interleaving is exact only for architectures whose temporal structure
@@ -120,7 +157,7 @@ bool namConfigIsWideA2(const nlohmann::json& modelJson) {
   layerArray["channels"] = 8;
   layerArray["bottleneck"] = 8;
   int fastWidth = 0;
-  return nam::wavenet::a2_fast::is_a2_shape(config, &fastWidth);
+  return nam::a2::is_a2_shape(config, &fastWidth);
 }
 
 // Gate for drop-loaded local NAM files: the catalog only serves
@@ -134,7 +171,7 @@ bool namConfigIsA2(const nlohmann::json& modelJson) {
   if (architecture == "WaveNet") {
     int channels = 0;
     return modelJson.contains("config") &&
-           (nam::wavenet::a2_fast::is_a2_shape(modelJson["config"], &channels) ||
+           (nam::a2::is_a2_shape(modelJson["config"], &channels) ||
             namConfigIsWideA2(modelJson));
   }
   if (architecture == "SlimmableContainer") {
@@ -169,20 +206,16 @@ bool namConfigIsParametric(const nlohmann::json& modelJson) {
          architecture == "ConcatLSTM";
 }
 
-// Stash folder for drop-loaded local models. The block's toneJson persists
+// Stash folder for drop-loaded local models (and their artwork, see
+// stashLocalArtwork). The block's toneJson persists
 // the stash path as its model_url, so a cache-lost reload (undo after
 // remove, undo across a tone swap) re-reads this copy even after the user's
 // original file moved. Content-addressed names dedupe re-drops of the same
 // file; stale entries age out (see cleanLocalModelStash). Same app-data
-// root as PresetManager. Persisted URLs are resolved back to this folder by
-// resolveLocalModelFile, which is what survives the iOS container rotating.
-juce::File localModelsDir() {
-  juce::File base = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
-#if JUCE_MAC
-  base = base.getChildFile("Application Support");
-#endif
-  return base.getChildFile("TONE3000").getChildFile("LocalModels");
-}
+// root as PresetManager (AppData.h). Persisted URLs are resolved back to
+// this folder by resolveLocalModelFile, which is what survives the iOS
+// container rotating (and the move into the App Group container).
+juce::File localModelsDir() { return t3k::appdata::root().getChildFile("LocalModels"); }
 
 // FNV-1a over the file bytes: stable across sessions and platforms without
 // pulling in juce_cryptography. The size suffix in the stash name backs up
@@ -195,6 +228,13 @@ juce::uint64 fnv1a64(const void* data, size_t size) {
     hash *= 1099511628211ULL;
   }
   return hash;
+}
+
+// A stash file's content-addressed name.
+juce::File stashFile(juce::uint64 hash, size_t size, const juce::String& extension) {
+  return localModelsDir().getChildFile(juce::String::toHexString(static_cast<juce::int64>(hash)) +
+                                       "-" + juce::String(static_cast<juce::int64>(size)) + "." +
+                                       extension);
 }
 
 // Caps for local file loads, the same whether the bytes arrive as a
@@ -233,73 +273,85 @@ juce::String localGearFromIr(const juce::AudioFormatReader& reader) {
   return seconds <= kShortIrMaxSeconds ? "cab" : juce::String();
 }
 
-// Artwork for local models: the image NAMTRIX embeds in the .nam itself
-// (metadata.image, a "data:image/jpeg;base64,..." or image/png data URL), or
-// an image beside the model with the same base name ("M4 - Marshall.nam" +
-// "M4 - Marshall.jpg"). Either way the bytes are copied into this cache,
-// named by their content hash, and the tone's images array points at the
-// copy with a file:// URL. The editor's ImageLoader reads file URLs directly
-// (juce::URL streams local files), decoding and sizing off the message thread
-// like any catalog artwork, so makeToneSummary and the UI need nothing new.
-//
-// Unlike the model stash, nothing here is swept: presets and DAW state point
-// at these files by path. If one goes missing anyway (cleared cache, another
-// Mac), the block's next model load re-derives it; see localArtworkMissing in
-// ProcessorChain.cpp.
-juce::File artworkCacheDir() {
-  juce::File base = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
-#if JUCE_MAC
-  base = base.getChildFile("Application Support");
-#endif
-  return base.getChildFile("NAMTRIX Player").getChildFile("Artwork");
-}
-
-// Artwork is decoration, so anything past these is ignored rather than
-// decoded for a 192 px tile. Embedded images are NAMTRIX's ~60 KB squares;
-// sidecars can be camera photos, hence the roomier cap.
+// Artwork for local models. Every source ends up as the same thing: a square
+// JPEG of at most kArtworkSide px (the side the UI caches artwork at,
+// ImageLoader::kArtSide) kept in the local-model stash, which the tone names
+// in `local_image` (see stashLocalArtwork). Presets and project state embed
+// those bytes, so the picture follows the tone to another machine. Sources,
+// in the order a load prefers them:
+//  - the image NAMTRIX embeds in the .nam itself (metadata.image, a
+//    "data:image/jpeg;base64,..." or image/png data URL);
+//  - for a folder, its cover image (folder.* or cover.*; encodeFolderArtwork);
+//  - an image beside the model with the same base name ("M4 - Marshall.nam"
+//    + "M4 - Marshall.jpg").
+// Artwork is decoration: anything unreadable or oversized is skipped and the
+// model loads without it.
+constexpr int kArtworkSide = 512;
+constexpr juce::int64 kMaxArtworkSourceBytes = 16 * 1024 * 1024;
+constexpr size_t kMaxArtworkBytes = 512 * 1024;
+// NAMTRIX embeds ~60 KB squares; anything past this in a .nam is ignored
+// rather than decoded.
 constexpr size_t kMaxEmbeddedArtworkBytes = 2 * 1024 * 1024;
-constexpr juce::int64 kMaxSidecarArtworkBytes = 8 * 1024 * 1024;
 
-// ".jpg" or ".png" when the bytes decode as that format, else nullptr. Sniffed
-// from the bytes rather than trusted from a MIME type or file extension, and
-// decoded once in full: a truncated or corrupt image must fall back to the
-// placeholder here, not reach the UI as a URL that never draws.
-const char* decodableArtworkExtension(const void* data, size_t size) {
-  juce::MemoryInputStream in(data, size, false);
-  const char* extension = nullptr;
-  if (juce::JPEGImageFormat().canUnderstand(in)) {
-    extension = ".jpg";
-  } else {
-    in.setPosition(0);
-    if (juce::PNGImageFormat().canUnderstand(in))
-      extension = ".png";
+// The larger side a JPEG's frame header declares, 0 when there is none.
+// Read without decoding, so an oversized image is refused before it costs
+// any memory.
+int jpegSide(const uint8_t* data, size_t size) {
+  if (size < 2 || data[0] != 0xFF || data[1] != 0xD8)
+    return 0;
+  for (size_t i = 2; i + 9 <= size; i += 2 + ((data[i + 2] << 8) | data[i + 3])) {
+    if (data[i] != 0xFF)
+      return 0;
+    // SOF0-SOF15, minus the three table markers that share the range.
+    const uint8_t marker = data[i + 1];
+    if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC)
+      return std::max((data[i + 5] << 8) | data[i + 6], (data[i + 7] << 8) | data[i + 8]);
   }
-  if (extension == nullptr || !juce::ImageFileFormat::loadFrom(data, size).isValid())
-    return nullptr;
-  return extension;
+  return 0;
 }
 
-// Copy image bytes into the artwork cache (written only when that content
-// isn't there yet) and return its file:// URL, or "" when they don't decode
-// or can't be stored.
-juce::String cacheArtworkBytes(const void* data, size_t size) {
-  const char* extension = decodableArtworkExtension(data, size);
-  if (extension == nullptr)
+// An image as artwork: the centre square, at most kArtworkSide px, as a JPEG.
+// Never upscaled. Halving steps before the final resize keep a camera-sized
+// photo from aliasing on the way down. Empty for an invalid image.
+std::vector<uint8_t> artworkJpegFrom(const juce::Image& photo) {
+  if (!photo.isValid())
     return {};
-  const juce::uint64 hash = fnv1a64(data, size);
-  const juce::File cached = artworkCacheDir().getChildFile(
-      juce::String::toHexString(static_cast<juce::int64>(hash)) + "-" +
-      juce::String(static_cast<juce::int64>(size)) + extension);
-  if (!cached.existsAsFile() &&
-      !(TONE3000Processor::ensureWritableDir(cached.getParentDirectory()) &&
-        cached.replaceWithData(data, size)))
+  const int side = std::min(photo.getWidth(), photo.getHeight());
+  juce::Image current = photo.getClippedImage(
+      {(photo.getWidth() - side) / 2, (photo.getHeight() - side) / 2, side, side});
+  const int target = std::min(side, kArtworkSide);
+  while (current.getWidth() / 2 >= target)
+    current = current.rescaled(current.getWidth() / 2, current.getHeight() / 2,
+                               juce::Graphics::highResamplingQuality);
+  if (current.getWidth() != target)
+    current = current.rescaled(target, target, juce::Graphics::highResamplingQuality);
+
+  // JPEG has no alpha: a transparent PNG lands on black, like the tile behind it.
+  juce::Image rgb(juce::Image::RGB, target, target, true);
+  {
+    juce::Graphics g(rgb);
+    g.fillAll(juce::Colours::black);
+    g.drawImageAt(current, 0, 0);
+  }
+  juce::MemoryOutputStream out;
+  juce::JPEGImageFormat jpeg;
+  jpeg.setQuality(0.85f);
+  if (!jpeg.writeImageToStream(rgb, out))
     return {};
-  return juce::URL(cached).toString(false);
+  const auto* data = static_cast<const uint8_t*>(out.getData());
+  return {data, data + out.getDataSize()};
 }
 
-// The model's embedded artwork, cached; "" when it has none or it's unusable.
-// Never throws: a bad image must not stop the model loading.
-juce::String cacheEmbeddedArtwork(const nlohmann::json& config) {
+// An image file as artwork; empty when it's missing, oversized or unreadable.
+std::vector<uint8_t> artworkJpegFromFile(const juce::File& file) {
+  if (!file.existsAsFile() || file.getSize() <= 0 || file.getSize() > kMaxArtworkSourceBytes)
+    return {};
+  return artworkJpegFrom(juce::ImageFileFormat::loadFrom(file));
+}
+
+// The model's embedded artwork as artwork bytes; empty when it has none or
+// it's unusable. Never throws: a bad image must not stop the model loading.
+std::vector<uint8_t> embeddedArtworkJpeg(const nlohmann::json& config) {
   try {
     const auto metadata = config.find("metadata");
     if (metadata == config.end() || !metadata->is_object())
@@ -313,7 +365,7 @@ juce::String cacheEmbeddedArtwork(const nlohmann::json& config) {
 
     auto reject = [](const juce::String& why) {
       juce::Logger::writeToLog("[LocalLoad] Embedded artwork ignored: " + why);
-      return juce::String();
+      return std::vector<uint8_t>();
     };
 
     const size_t comma = dataUrl.find(',');
@@ -338,17 +390,26 @@ juce::String cacheEmbeddedArtwork(const nlohmann::json& config) {
     if (decoded.getDataSize() > kMaxEmbeddedArtworkBytes)
       return reject("too large");
 
-    const juce::String url = cacheArtworkBytes(decoded.getData(), decoded.getDataSize());
-    if (url.isEmpty())
+    // Sniffed from the bytes, not trusted from the header.
+    juce::MemoryInputStream in(decoded.getData(), decoded.getDataSize(), false);
+    bool known = juce::JPEGImageFormat().canUnderstand(in);
+    if (!known) {
+      in.setPosition(0);
+      known = juce::PNGImageFormat().canUnderstand(in);
+    }
+    if (!known)
+      return reject("not a JPEG or PNG");
+    auto jpeg = artworkJpegFrom(juce::ImageFileFormat::loadFrom(decoded.getData(), decoded.getDataSize()));
+    if (jpeg.empty())
       return reject("doesn't decode as an image");
-    return url;
+    return jpeg;
   } catch (const std::exception&) {
     return {};
   }
 }
 
-// The same-named image beside a model, cached; "" when there is none.
-juce::String cacheSidecarArtwork(const juce::File& modelFile) {
+// The same-named image beside a model as artwork bytes; empty when there is none.
+std::vector<uint8_t> sidecarArtworkJpeg(const juce::File& modelFile) {
   // Preference order when several exist.
   static const char* kImageExtensions[] = {".jpg", ".jpeg", ".png"};
 
@@ -369,44 +430,54 @@ juce::String cacheSidecarArtwork(const juce::File& modelFile) {
   }
 
   for (const auto& candidate : candidates) {
-    if (candidate.getSize() <= 0)
-      continue;
-    if (candidate.getSize() > kMaxSidecarArtworkBytes) {
-      juce::Logger::writeToLog("[LocalLoad] Artwork too large, ignoring: " + candidate.getFileName());
-      continue;
-    }
-    juce::MemoryBlock bytes;
-    if (!candidate.loadFileAsData(bytes) || bytes.getSize() == 0)
-      continue;
-    if (const juce::String url = cacheArtworkBytes(bytes.getData(), bytes.getSize());
-        url.isNotEmpty()) {
+    if (auto jpeg = artworkJpegFromFile(candidate); !jpeg.empty()) {
       juce::Logger::writeToLog("[LocalLoad] Artwork: " + candidate.getFileName());
-      return url;
+      return jpeg;
     }
+    juce::Logger::writeToLog("[LocalLoad] Artwork skipped: " + candidate.getFileName());
   }
   return {};
 }
 
-// The first sidecar among a load's models, in load order; "" when none has one.
-juce::String cacheSidecarArtwork(const juce::Array<juce::File>& modelFiles) {
+// The first sidecar among a load's models, in load order; empty when none has one.
+std::vector<uint8_t> sidecarArtworkJpeg(const juce::Array<juce::File>& modelFiles) {
   for (const auto& file : modelFiles)
-    if (const juce::String url = cacheSidecarArtwork(file); url.isNotEmpty())
-      return url;
+    if (auto jpeg = sidecarArtworkJpeg(file); !jpeg.empty())
+      return jpeg;
   return {};
+}
+
+// The folder's cover image as artwork bytes, empty when it has none it can
+// read. `folder` or `cover` as .png, .jpg or .jpeg, matched by lowercased
+// name (see loadLocalTonePath); the first of that order wins.
+std::vector<uint8_t> encodeFolderArtwork(const juce::File& folder) {
+  static const juce::StringArray names{"folder.png", "folder.jpg", "folder.jpeg",
+                                       "cover.png",  "cover.jpg",  "cover.jpeg"};
+  juce::File source;
+  int best = names.size();
+  for (const auto& file : folder.findChildFiles(juce::File::findFiles, false)) {
+    const int rank = names.indexOf(file.getFileName().toLowerCase());
+    if (rank >= 0 && rank < best) {
+      best = rank;
+      source = file;
+    }
+  }
+  return source == juce::File() ? std::vector<uint8_t>() : artworkJpegFromFile(source);
 }
 
 // One local file's bytes: validate and stash a content-addressed copy.
 // Validation happens here, at load time, instead of letting a bad file
 // reach the background loader: its failure surfaces as a retry badge, which
 // is the wrong affordance for a file that can never load. Returns the model
-// object { id, name, model_url[, gear] } for the synthetic tone, or void
-// with `error` set to a user-facing message.
+// object { id, name, model_url[, gear][, content_hash] } for the synthetic
+// tone, or void with `error` set to a user-facing message.
 //
-// `artworkUrl`, when given and still empty, receives the model's embedded
-// artwork (see cacheEmbeddedArtwork), read from the JSON validation already
-// parsed, so a folder load ends up with the first model's that has one.
+// `artworkJpeg`, when given and still empty, receives the model's embedded
+// artwork as the JPEG the stash keeps (see embeddedArtworkJpeg), read from
+// the JSON validation already parsed, so a folder load ends up with the
+// first model's that has one.
 juce::var stashLocalBytes(const juce::String& filename, juce::MemoryOutputStream& decoded,
-                          juce::String& error, juce::String* artworkUrl = nullptr) {
+                          juce::String& error, std::vector<uint8_t>* artworkJpeg = nullptr) {
   auto fail = [&](const juce::String& message) {
     juce::Logger::writeToLog("[LocalLoad] " + filename + ": " + message);
     error = message;
@@ -418,10 +489,12 @@ juce::var stashLocalBytes(const juce::String& filename, juce::MemoryOutputStream
   if (!isNam && extension != "wav")
     return fail("Only .nam and .wav files are supported");
 
-  // Inferred while the file is open for validation anyway (see
-  // localGearFromNamMetadata / localGearFromIr); "" when unknown.
+  // Read while the file is open for validation anyway: its gear (see
+  // localGearFromNamMetadata / localGearFromIr; "" when unknown) and its
+  // content hash (ContentHash.h; "" when the file has none).
   juce::String gear;
-  juce::String artwork;
+  std::vector<uint8_t> artwork;
+  std::string contentHash;
   if (isNam) {
     try {
       const auto* bytes = static_cast<const char*>(decoded.getData());
@@ -429,8 +502,9 @@ juce::var stashLocalBytes(const juce::String& filename, juce::MemoryOutputStream
       if (!namConfigIsA2(config) && !namConfigIsParametric(config))
         return fail("Only A2 and parametric NAM files are supported");
       gear = localGearFromNamMetadata(config);
-      if (artworkUrl != nullptr && artworkUrl->isEmpty())
-        artwork = cacheEmbeddedArtwork(config);
+      if (artworkJpeg != nullptr && artworkJpeg->empty())
+        artwork = embeddedArtworkJpeg(config);
+      contentHash = t3k::content_hash::nam(config);
     } catch (const std::exception&) {
       return fail("Not a valid NAM file");
     }
@@ -443,12 +517,11 @@ juce::var stashLocalBytes(const juce::String& filename, juce::MemoryOutputStream
     if (reader == nullptr || reader->lengthInSamples <= 0)
       return fail("Not a valid WAV file");
     gear = localGearFromIr(*reader);
+    contentHash = t3k::content_hash::ir(decoded.getData(), decoded.getDataSize());
   }
 
   const juce::uint64 hash = fnv1a64(decoded.getData(), decoded.getDataSize());
-  const juce::File stash = localModelsDir().getChildFile(
-      juce::String::toHexString(static_cast<juce::int64>(hash)) + "-" +
-      juce::String(static_cast<juce::int64>(decoded.getDataSize())) + "." + extension);
+  const juce::File stash = stashFile(hash, decoded.getDataSize(), extension);
   if (!stash.existsAsFile()) {
     // The stash folder can exist without being writable (root-owned after a
     // sudo'd install script or a restored backup; github issue #76 saw every
@@ -476,29 +549,31 @@ juce::var stashLocalBytes(const juce::String& filename, juce::MemoryOutputStream
     model->setProperty("gear", gear);
   // Only once the model itself made it: a file that fails to stash can't
   // lend the tone its artwork.
-  if (artwork.isNotEmpty())
-    *artworkUrl = artwork;
+  if (!artwork.empty())
+    *artworkJpeg = std::move(artwork);
+  // What TONE3000 finds this file's catalog model by (the UI's ToneIdentity).
+  if (!contentHash.empty())
+    model->setProperty("content_hash", juce::String(contentHash));
   return juce::var(model.get());
 }
 
 // A file shipped as { name, data } with base64 bytes. The DSP tests feed
-// files this way (it predates the on-disk path below, from when the UI
-// could only hand over bytes); the UI itself always has a path.
+// files this way; the UI itself always has a path.
 juce::var stashLocalFile(const juce::String& filename, const juce::String& base64Data,
-                         juce::String& error, juce::String* artworkUrl) {
+                         juce::String& error, std::vector<uint8_t>* artworkJpeg) {
   juce::MemoryOutputStream decoded;
   if (!juce::Base64::convertFromBase64(decoded, base64Data) || decoded.getDataSize() == 0) {
     juce::Logger::writeToLog("[LocalLoad] " + filename + ": Couldn't read the dropped file");
     error = "Couldn't read the dropped file";
     return {};
   }
-  return stashLocalBytes(filename, decoded, error, artworkUrl);
+  return stashLocalBytes(filename, decoded, error, artworkJpeg);
 }
 
 // A file native already has on disk (the tile menus' file picker flow;
 // no base64 round-trip).
 juce::var stashLocalFileFromDisk(const juce::File& file, juce::String& error,
-                                 juce::String* artworkUrl) {
+                                 std::vector<uint8_t>* artworkJpeg) {
   juce::MemoryOutputStream bytes;
   juce::FileInputStream in(file);
   if (!in.openedOk() || bytes.writeFromInputStream(in, -1) <= 0) {
@@ -506,7 +581,7 @@ juce::var stashLocalFileFromDisk(const juce::File& file, juce::String& error,
     error = "Couldn't read the file";
     return {};
   }
-  juce::var model = stashLocalBytes(file.getFileName(), bytes, error, artworkUrl);
+  juce::var model = stashLocalBytes(file.getFileName(), bytes, error, artworkJpeg);
   // Where the model came from, so a photo dropped on it later can be saved
   // into the file itself (embedLocalArtwork).
   if (auto* object = model.getDynamicObject())
@@ -528,7 +603,7 @@ juce::var stashLocalFileFromDisk(const juce::File& file, juce::String& error,
 // "Couldn't read the file". juce::URL::createInputStream goes through the
 // bookmark and the scope, so it reads the same bytes the user actually picked.
 juce::var stashLocalFileFromUrl(const juce::URL& url, juce::String& error,
-                                juce::String* artworkUrl) {
+                                std::vector<uint8_t>* artworkJpeg) {
   const juce::String filename = TONE3000Processor::localFileNameFromUrl(url);
   juce::MemoryOutputStream bytes;
   const auto in = url.createInputStream(
@@ -538,7 +613,7 @@ juce::var stashLocalFileFromUrl(const juce::URL& url, juce::String& error,
     error = "Couldn't read the file";
     return {};
   }
-  return stashLocalBytes(filename, bytes, error, artworkUrl);
+  return stashLocalBytes(filename, bytes, error, artworkJpeg);
 }
 
 // Writing artwork into a .nam (embedLocalArtwork). The file is edited as
@@ -692,36 +767,6 @@ bool sameApartFromImage(nlohmann::json before, nlohmann::json after, const std::
   return detachMetadata(before) == detachMetadata(after) && before == after;
 }
 
-// A dropped photo as NAMTRIX artwork: the centre square, at most
-// kEmbeddedArtworkSide px, as a JPEG. Halving steps before the final resize
-// keep a camera-sized photo from aliasing on the way down to 512.
-constexpr int kEmbeddedArtworkSide = 512;
-
-juce::MemoryBlock artworkJpegFrom(const juce::Image& photo) {
-  const int side = std::min(photo.getWidth(), photo.getHeight());
-  juce::Image current = photo.getClippedImage(
-      {(photo.getWidth() - side) / 2, (photo.getHeight() - side) / 2, side, side});
-  const int target = std::min(side, kEmbeddedArtworkSide);
-  while (current.getWidth() / 2 >= target)
-    current = current.rescaled(current.getWidth() / 2, current.getHeight() / 2,
-                               juce::Graphics::highResamplingQuality);
-  if (current.getWidth() != target)
-    current = current.rescaled(target, target, juce::Graphics::highResamplingQuality);
-
-  // JPEG has no alpha: a transparent PNG lands on black, like the tile behind it.
-  juce::Image rgb(juce::Image::RGB, target, target, true);
-  {
-    juce::Graphics g(rgb);
-    g.fillAll(juce::Colours::black);
-    g.drawImageAt(current, 0, 0);
-  }
-  juce::MemoryOutputStream out;
-  juce::JPEGImageFormat jpeg;
-  jpeg.setQuality(0.85f);
-  jpeg.writeImageToStream(rgb, out);
-  return out.getMemoryBlock();
-}
-
 // Shared user-facing error result for the local-load entry points.
 juce::var localToneError(const juce::String& title, const juce::String& message) {
   juce::Logger::writeToLog("[LocalLoad] " + title + ": " + message);
@@ -801,11 +846,11 @@ juce::var TONE3000Processor::loadLocalTone(const juce::String& title, const juce
   // single-file drop is exactly that file's error).
   juce::Array<juce::var> models;
   juce::String firstError;
-  juce::String artworkUrl;  // embedded only: bytes carry no folder to look beside
+  std::vector<uint8_t> artworkJpeg;  // embedded only: bytes carry no folder to look beside
   for (const auto& file : *fileArray) {
     juce::String error;
     const juce::var model =
-        stashLocalFile(file["name"].toString(), file["data"].toString(), error, &artworkUrl);
+        stashLocalFile(file["name"].toString(), file["data"].toString(), error, &artworkJpeg);
     if (!model.isObject()) {
       if (firstError.isEmpty())
         firstError = error;
@@ -815,13 +860,13 @@ juce::var TONE3000Processor::loadLocalTone(const juce::String& title, const juce
   }
 
   return finishLocalToneLoad(title, models, firstError, fileArray->size(), targetInsertId,
-                             artworkUrl);
+                             models.isEmpty() ? juce::String() : stashLocalArtwork(artworkJpeg));
 }
 
 juce::var TONE3000Processor::loadLocalTonePath(const juce::File& source,
                                                const std::string& targetInsertId) {
   if (source.isDirectory()) {
-    // Folder rules mirror the UI's folder drop (useToneLoadFlow.ts): every
+    // Folder rules: every
     // .nam/.wav under the folder (subfolders included), the majority
     // extension decides NAM vs IR, everything else is ignored. Extension
     // matching is by lowercased name, not findChildFiles wildcards, which
@@ -855,10 +900,10 @@ juce::var TONE3000Processor::loadLocalTonePath(const juce::File& source,
 
     juce::Array<juce::var> models;
     juce::String firstError;
-    juce::String artworkUrl;
+    std::vector<uint8_t> artworkJpeg;
     for (const auto& file : picked) {
       juce::String error;
-      const juce::var model = stashLocalFileFromDisk(file, error, &artworkUrl);
+      const juce::var model = stashLocalFileFromDisk(file, error, &artworkJpeg);
       if (!model.isObject()) {
         if (firstError.isEmpty())
           firstError = error;
@@ -867,11 +912,18 @@ juce::var TONE3000Processor::loadLocalTonePath(const juce::File& source,
       models.add(model);
     }
 
-    // Embedded artwork wins; otherwise the first model with an image beside it.
-    if (artworkUrl.isEmpty() && !models.isEmpty())
-      artworkUrl = cacheSidecarArtwork(picked);
+    // The tile's picture: a model's embedded artwork first, then the
+    // folder's cover image, then the first model with an image beside it.
+    // Nothing to picture when no model loaded.
+    if (models.isEmpty())
+      return finishLocalToneLoad(title, models, firstError, picked.size(), targetInsertId);
+    juce::String localImage = stashLocalArtwork(artworkJpeg);
+    if (localImage.isEmpty())
+      localImage = stashLocalArtwork(encodeFolderArtwork(source));
+    if (localImage.isEmpty())
+      localImage = stashLocalArtwork(sidecarArtworkJpeg(picked));
     return finishLocalToneLoad(title, models, firstError, picked.size(), targetInsertId,
-                               artworkUrl);
+                               localImage);
   }
 
   const juce::String title = source.getFileNameWithoutExtension();
@@ -882,14 +934,16 @@ juce::var TONE3000Processor::loadLocalTonePath(const juce::File& source,
     return localToneError(title, "File is too large");
 
   juce::String error;
-  juce::String artworkUrl;
-  const juce::var model = stashLocalFileFromDisk(source, error, &artworkUrl);
+  std::vector<uint8_t> artworkJpeg;
+  const juce::var model = stashLocalFileFromDisk(source, error, &artworkJpeg);
   if (!model.isObject())
     return localToneError(title, error);
 
-  if (artworkUrl.isEmpty())
-    artworkUrl = cacheSidecarArtwork(source);
-  return finishLocalToneLoad(title, {model}, {}, 1, targetInsertId, artworkUrl);
+  // Embedded artwork first, then a same-named image beside the file. Single
+  // files never look for a folder cover.
+  if (artworkJpeg.empty())
+    artworkJpeg = sidecarArtworkJpeg(source);
+  return finishLocalToneLoad(title, {model}, {}, 1, targetInsertId, stashLocalArtwork(artworkJpeg));
 }
 
 juce::var TONE3000Processor::loadLocalToneUrls(const juce::Array<juce::URL>& sources,
@@ -925,10 +979,10 @@ juce::var TONE3000Processor::loadLocalToneUrls(const juce::Array<juce::URL>& sou
   // .wav by name before it looks at the bytes, with the same message.
   // Embedded artwork only: a security-scoped URL can't be listed for a
   // sidecar beside it (see stashLocalFileFromUrl).
-  juce::String artworkUrl;
+  std::vector<uint8_t> artworkJpeg;
   for (const auto& url : picked) {
     juce::String error;
-    const juce::var model = stashLocalFileFromUrl(url, error, &artworkUrl);
+    const juce::var model = stashLocalFileFromUrl(url, error, &artworkJpeg);
     if (!model.isObject()) {
       if (firstError.isEmpty())
         firstError = error;
@@ -941,14 +995,14 @@ juce::var TONE3000Processor::loadLocalToneUrls(const juce::Array<juce::URL>& sou
     return localToneError(title, firstError.isEmpty() ? "Couldn't read the file" : firstError);
 
   return finishLocalToneLoad(title, models, firstError, picked.size(), targetInsertId,
-                             artworkUrl);
+                             stashLocalArtwork(artworkJpeg));
 }
 
 juce::var TONE3000Processor::finishLocalToneLoad(const juce::String& title,
                                                  const juce::Array<juce::var>& stashedModels,
                                                  const juce::String& firstError, int fileCount,
                                                  const std::string& targetInsertId,
-                                                 const juce::String& imageUrl) {
+                                                 const juce::String& localImage) {
   // Identical bytes under two names would collide on the content-derived
   // id (cache key, picker selection); the first name wins.
   juce::Array<juce::var> models;
@@ -974,11 +1028,11 @@ juce::var TONE3000Processor::finishLocalToneLoad(const juce::String& title,
   tone->setProperty("title", title);
   tone->setProperty("format", isNam ? "nam" : "ir");
   tone->setProperty("models", models);
-  // Artwork embedded in a model or found beside one (cacheEmbeddedArtwork,
-  // cacheSidecarArtwork). Same shape as a catalog tone's images array, so it
-  // reaches the tile and the detail card through the usual path.
-  if (imageUrl.isNotEmpty())
-    tone->setProperty("images", juce::Array<juce::var>{juce::var(imageUrl)});
+  // The tone's own picture (embedded in a model, the folder's cover, or an
+  // image beside a model), as the URL of its stash copy (see
+  // stashLocalArtwork). Kept apart from `images`, which is catalog artwork.
+  if (localImage.isNotEmpty())
+    tone->setProperty("local_image", localImage);
 
   // Same catalog `gear` field a TONE3000 tone carries, inferred from the
   // first file (see stashLocalBytes); the tile draws that gear's glyph
@@ -1066,10 +1120,11 @@ juce::var TONE3000Processor::embedLocalArtwork(const std::string& blockId,
   const juce::Image photo = juce::ImageFileFormat::loadFrom(image);
   if (!photo.isValid())
     return fail("Couldn't read that photo");
-  const juce::MemoryBlock jpeg = artworkJpegFrom(photo);
+  const std::vector<uint8_t> jpeg = artworkJpegFrom(photo);
+  if (jpeg.empty())
+    return fail("Couldn't read that photo");
   const std::string dataUrl =
-      "data:image/jpeg;base64," +
-      juce::Base64::toBase64(jpeg.getData(), jpeg.getSize()).toStdString();
+      "data:image/jpeg;base64," + juce::Base64::toBase64(jpeg.data(), jpeg.size()).toStdString();
 
   // 3. The edit, made only to the model the block is playing: a file
   // retrained or replaced since it was loaded is left alone.
@@ -1103,7 +1158,7 @@ juce::var TONE3000Processor::embedLocalArtwork(const std::string& blockId,
   newBytes.write(edited->data(), edited->size());
   juce::String stashError;
   const juce::var stashed = stashLocalBytes(source.getFileName(), newBytes, stashError);
-  const juce::String artworkUrl = cacheArtworkBytes(jpeg.getData(), jpeg.getSize());
+  const juce::String artworkUrl = stashLocalArtwork(jpeg);
   {
     juce::ScopedLock lock(chainMutex);
     ChainBlock* block = findBlockById(blockId);
@@ -1117,8 +1172,10 @@ juce::var TONE3000Processor::embedLocalArtwork(const std::string& blockId,
               if (auto* entry = model.getDynamicObject();
                   entry != nullptr && static_cast<int>(entry->getProperty("id")) == modelId)
                 entry->setProperty("model_url", stashed["model_url"]);
-        if (artworkUrl.isNotEmpty())
-          object->setProperty("images", juce::Array<juce::var>{juce::var(artworkUrl)});
+        if (artworkUrl.isNotEmpty()) {
+          object->setProperty("local_image", artworkUrl);
+          object->removeProperty("images");  // v0.20-v0.21 kept local artwork here
+        }
         setToneOnBlock(*block, block->toneId, juce::JSON::toString(tone), tone);
         if (stashed.isObject())
           block->modelCache[modelId] = std::vector<uint8_t>(edited->begin(), edited->end());
@@ -1219,7 +1276,7 @@ bool TONE3000Processor::ensureWritableDir(const juce::File& dir) {
 int TONE3000Processor::sweepLeakedIrTempFiles(const juce::File& tempDir) {
   // Builds through v0.0.2 wrote one "<uuid>_ir.wav" per IR engine build into
   // the OS temp dir and never deleted it (github issue #25: hundreds of MB
-  // after a session of preset browsing). The loader now scopes its temp file
+  // after a session of preset browsing). The loader scopes its temp file
   // to the engine build (see prepareBlockModelOffThread), so anything
   // matching the pattern is that legacy bloat or a crash leftover. Nothing
   // ever reads these files after the build, so deleting them is safe even
@@ -1254,17 +1311,16 @@ juce::File TONE3000Processor::resolveLocalModelFile(const juce::File& stashRoot,
   // The stored path is gone. On iOS that is the normal case after a
   // reinstall or an app update: the data container's UUID rotates, so every
   // absolute path a preset, an undo snapshot or the saved app state baked in
-  // points at a container that no longer exists, and the block came back as
-  // "Download failed / Retry". Stash names are content hashes in one flat
-  // folder, so re-rooting the name is exact, not a guess. On desktop the
+  // points at a container that no longer exists, and the block would come
+  // back as "Download failed / Retry". Stash names are content hashes in one
+  // flat folder, so re-rooting the name is exact, not a guess. On desktop the
   // root never moves, so a path this machine wrote still exists and comes
-  // back untouched above. The one desktop case this does change is a preset
-  // or saved state carrying a stash URL from another machine or account:
-  // that path is gone here too, and the block now re-roots it into the local
-  // stash (and refreshLocalStashCopy writes the embedded bytes there) instead
-  // of reading from the embedded cache alone. Same bytes, one more file on
-  // disk. Not gated on JUCE_IOS because that case is a repair, not a
-  // regression.
+  // back untouched above. The one desktop case this affects is a preset or
+  // saved state carrying a stash URL from another machine or account: that
+  // path is gone here too, so the block re-roots it into the local stash (and
+  // refreshLocalStashCopy writes the embedded bytes there) instead of reading
+  // from the embedded cache alone. Same bytes, one more file on disk. Not
+  // gated on JUCE_IOS because that case is a repair too.
   const juce::String name = stored.getFileName();
   if (name.isEmpty() || name == "." || name == "..")
     return stored;
@@ -1293,6 +1349,42 @@ void TONE3000Processor::refreshLocalStashCopy(const juce::String& modelUrl,
     juce::Logger::writeToLog("[LocalLoad] Couldn't restore stash copy " + stash.getFileName());
 }
 
+bool TONE3000Processor::isLocalArtwork(const void* data, size_t size) {
+  const int side = jpegSide(static_cast<const uint8_t*>(data), size);
+  return size <= kMaxArtworkBytes && side > 0 && side <= kArtworkSide;
+}
+
+juce::File TONE3000Processor::localArtworkFile(const juce::String& artworkUrl) {
+  const juce::File stash = resolveLocalModelFile(localModelsDir(), artworkUrl);
+  return stash.isAChildOf(localModelsDir()) ? stash : juce::File();
+}
+
+juce::String TONE3000Processor::stashLocalArtwork(const std::vector<uint8_t>& jpeg) {
+  if (!isLocalArtwork(jpeg.data(), jpeg.size()))
+    return {};
+  const juce::File stash = stashFile(fnv1a64(jpeg.data(), jpeg.size()), jpeg.size(), "jpg");
+  const juce::String url = juce::URL(stash).toString(false);
+  refreshLocalStashCopy(url, jpeg);
+  return stash.existsAsFile() ? url : juce::String();
+}
+
+juce::String TONE3000Processor::authorizationHeaderFor(const juce::String& modelUrl,
+                                                      const juce::String& token,
+                                                      const juce::String& apiOrigin) {
+  // A prefix match on "<origin>/", not juce::URL's host and port parsing,
+  // which reads "https://our.host:443@other.host/" as our host. A www origin
+  // also covers its bare domain, which redirects to it.
+  const juce::String origin = apiOrigin.trimCharactersAtEnd("/");
+  if (token.isEmpty() || !origin.contains("://"))
+    return {};
+  const juce::String scheme = origin.upToFirstOccurrenceOf("://", true, false);
+  const juce::String host = origin.fromFirstOccurrenceOf("://", false, false);
+  const bool onOrigin = modelUrl.startsWithIgnoreCase(origin + "/") ||
+                        (host.startsWithIgnoreCase("www.") &&
+                         modelUrl.startsWithIgnoreCase(scheme + host.substring(4) + "/"));
+  return onOrigin ? "Authorization: Bearer " + token : juce::String();
+}
+
 std::vector<uint8_t> TONE3000Processor::fetchModelFromUrl(const juce::String& modelUrl) {
   juce::URL url(modelUrl);
 
@@ -1315,30 +1407,45 @@ std::vector<uint8_t> TONE3000Processor::fetchModelFromUrl(const juce::String& mo
     return std::vector<uint8_t>(bytes, bytes + data.getSize());
   }
 
-  // The TONE3000 API requires a Bearer token on `model_url` requests;
-  // attach the latest token the UI handed us, if any. Anonymous fetches still
-  // work for legacy public URLs, so we degrade gracefully when no token is set.
+  // The TONE3000 API requires a Bearer token on `model_url` requests. The URL
+  // comes from a preset or project, so the token goes only to our own API
+  // origin; anything else (legacy public storage URLs) is fetched anonymously.
   // Chain the option builders since `InputStreamOptions` has no copy-assign.
-  const juce::String token = getAccessToken();
-  const juce::String extraHeaders =
-      token.isNotEmpty() ? juce::String("Authorization: Bearer ") + token
-                         : juce::String();
+  juce::String token, apiOrigin;
+  {
+    juce::ScopedLock lock(accessTokenMutex);
+    token = accessToken;
+    apiOrigin = accessTokenOrigin;
+  }
+  const juce::String extraHeaders = authorizationHeaderFor(modelUrl, token, apiOrigin);
   if (token.isEmpty()) {
     // Happens when a restore-time load misses the embedded cache before the
     // UI has pushed the auth token; the API rejects anonymous model fetches.
     juce::Logger::writeToLog("[ModelLoader] Fetching model without auth token (may be rejected)");
+  } else if (extraHeaders.isEmpty()) {
+    juce::Logger::writeToLog("[ModelLoader] Model URL is not on the API origin; fetching without "
+                             "auth token: " + url.getOrigin());
   }
 
+  int statusCode = 0;
   auto options =
       juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inAddress)
           .withConnectionTimeoutMs(30000)
-          .withExtraHeaders(extraHeaders);
+          .withExtraHeaders(extraHeaders)
+          .withStatusCode(&statusCode);
 
   std::unique_ptr<juce::InputStream> stream(url.createInputStream(options));
 
   if (!stream) {
     juce::Logger::writeToLog("[ModelLoader] Failed to open stream for model URL (network down or "
-                             "unreachable): " + modelUrl);
+                             "unreachable, last HTTP status " + juce::String(statusCode) +
+                             "): " + modelUrl);
+    return {};
+  }
+
+  if (statusCode < 200 || statusCode >= 300) {
+    juce::Logger::writeToLog("[ModelLoader] Model URL returned HTTP " + juce::String(statusCode) +
+                             ": " + modelUrl);
     return {};
   }
 
@@ -1405,7 +1512,8 @@ TONE3000Processor::PreparedBlockModel TONE3000Processor::prepareBlockModelOffThr
     const juce::String& filename,
     double namSlimSize,
     const std::vector<float>& namParamValues,
-    bool rederiveArtwork) {
+    bool rederiveArtwork,
+    const juce::String& artworkSourcePath) {
   PreparedBlockModel out;
 
   if (modelData.empty()) {
@@ -1430,8 +1538,12 @@ TONE3000Processor::PreparedBlockModel TONE3000Processor::prepareBlockModelOffThr
           nlohmann::json::parse(modelData.begin(), modelData.end());
 
       // From the JSON this prepare parses anyway; never fails the load.
-      if (rederiveArtwork)
-        out.artworkUrl = cacheEmbeddedArtwork(config);
+      if (rederiveArtwork) {
+        auto jpeg = embeddedArtworkJpeg(config);
+        if (jpeg.empty() && juce::File::isAbsolutePath(artworkSourcePath))
+          jpeg = sidecarArtworkJpeg(juce::File(artworkSourcePath));
+        out.artworkUrl = stashLocalArtwork(jpeg);
+      }
 
       // Oversampling: phase-safe architectures get one native-rate instance
       // per phase (see NamEngine.h); anything else runs a single instance
@@ -1565,12 +1677,6 @@ TONE3000Processor::PreparedBlockModel TONE3000Processor::prepareBlockModelOffThr
       // non-uniform engine, a CPU choice, not an audible one. All audible
       // logic (output pad, default mix) uses the trimmed length below.
       const bool engineLongIr = irLengthUpperBound > kShortIrMaxBaseSamples;
-      auto makeConvolver = [engineLongIr] {
-        return engineLongIr ? std::make_unique<juce::dsp::Convolution>(
-                                  juce::dsp::Convolution::NonUniform{kIrNonUniformHeadSamples})
-                            : std::make_unique<juce::dsp::Convolution>();
-      };
-
       // IR convolution always runs at the base rate: when the chain is
       // oversampled, the block's island (ChainBlock::irBaseRateIsland) hands
       // the convolver base-rate frames, and the RT path never passes more
@@ -1596,7 +1702,8 @@ TONE3000Processor::PreparedBlockModel TONE3000Processor::prepareBlockModelOffThr
       // the convolver until that window has provably elapsed: the install
       // and its crossfade happen here on the loader thread, and the engine
       // goes live deterministically full-wet with silent state.
-      auto elapseConvolverInstallFade = [&spec](juce::dsp::Convolution& convolver) {
+      auto elapseConvolverInstallFade = [](juce::dsp::Convolution& convolver,
+                                           const juce::dsp::ProcessSpec& spec) {
         const int chunk = static_cast<int>(spec.maximumBlockSize);
         juce::AudioBuffer<float> silence(static_cast<int>(spec.numChannels), chunk);
         silence.clear();
@@ -1608,25 +1715,48 @@ TONE3000Processor::PreparedBlockModel TONE3000Processor::prepareBlockModelOffThr
         }
       };
 
-      // Mono fallback convolver: IR channel 0 applied to every audio channel.
-      auto convolverMono = makeConvolver();
-      convolverMono->loadImpulseResponse(tempFile, juce::dsp::Convolution::Stereo::no,
-                                         juce::dsp::Convolution::Trim::yes, maxIrFileSamples,
-                                         juce::dsp::Convolution::Normalise::no);
-      convolverMono->prepare(spec);
-      elapseConvolverInstallFade(*convolverMono);
-      out.convolverMono = std::move(convolverMono);
+      using Conv = juce::dsp::Convolution;
+      juce::AudioBuffer<float> fileIr(irNumChannels, engineLongIr ? int(fileSamplesToLoad) : 0);
+      reader->read(fileIr.getArrayOfWritePointers(), irNumChannels, 0, fileIr.getNumSamples());
+      auto buildConvolver = [&](Conv::Stereo stereo, std::unique_ptr<Conv>& head,
+                                std::unique_ptr<IrTail>& tail) {
+        head = std::make_unique<Conv>();
+        int kernelSamples = 0;
+        if (!engineLongIr) {
+          head->loadImpulseResponse(tempFile, stereo, Conv::Trim::yes, maxIrFileSamples,
+                                    Conv::Normalise::no);
+        } else {
+          auto kernel = baseRateKernel(fileIr, stereo == Conv::Stereo::yes ? irNumChannels : 1,
+                                       fileSampleRate);
+          kernelSamples = kernel.getNumSamples();
+          const int split = std::min(kernelSamples, kIrTailSplit);
+          if (kernelSamples > split) {
+            juce::AudioBuffer<float> tailIr(kernel.getNumChannels(), kernelSamples - split);
+            for (int ch = 0; ch < kernel.getNumChannels(); ++ch)
+              tailIr.copyFrom(ch, 0, kernel, ch, split, tailIr.getNumSamples());
+            auto tailConvolver = std::make_unique<Conv>(Conv::NonUniform{kIrNonUniformHeadSamples});
+            tailConvolver->loadImpulseResponse(std::move(tailIr), kChainBaseSampleRate, stereo,
+                                               Conv::Trim::no, Conv::Normalise::no);
+            const juce::dsp::ProcessSpec tailSpec{kChainBaseSampleRate, kIrTailChunk, 2};
+            tailConvolver->prepare(tailSpec);
+            elapseConvolverInstallFade(*tailConvolver, tailSpec);
+            tail = std::make_unique<IrTail>(std::move(tailConvolver));
+          }
+          kernel.setSize(kernel.getNumChannels(), split, true);
+          head->loadImpulseResponse(std::move(kernel), kChainBaseSampleRate, stereo, Conv::Trim::no,
+                                    Conv::Normalise::no);
+        }
+        head->prepare(spec);
+        elapseConvolverInstallFade(*head, spec);
+        return engineLongIr ? kernelSamples : head->getCurrentIRSize();
+      };
 
+      // Mono fallback convolver: IR channel 0 applied to every audio channel.
+      const int engineIrSamples =
+          buildConvolver(Conv::Stereo::no, out.convolverMono, out.irTailMono);
       // True-stereo convolver: only meaningful when the file actually has 2 channels.
-      if (irNumChannels > 1) {
-        auto convolverStereo = makeConvolver();
-        convolverStereo->loadImpulseResponse(tempFile, juce::dsp::Convolution::Stereo::yes,
-                                             juce::dsp::Convolution::Trim::yes, maxIrFileSamples,
-                                             juce::dsp::Convolution::Normalise::no);
-        convolverStereo->prepare(spec);
-        elapseConvolverInstallFade(*convolverStereo);
-        out.convolverStereo = std::move(convolverStereo);
-      }
+      if (irNumChannels > 1)
+        buildConvolver(Conv::Stereo::yes, out.convolverStereo, out.irTailStereo);
 
       // The engine was built synchronously above, so it can report the real
       // (trimmed + resampled) kernel length, the basis for the length verdict
@@ -1634,7 +1764,6 @@ TONE3000Processor::PreparedBlockModel TONE3000Processor::prepareBlockModelOffThr
       // defensively. (The block's final cab/reverb classification also
       // weighs the tone's gear, which only the apply step knows; see
       // irIsLongFor.)
-      const int engineIrSamples = out.convolverMono->getCurrentIRSize();
       const int irLengthBaseSamples = engineIrSamples > 0 ? engineIrSamples : irLengthUpperBound;
 
       out.irNumChannels = irNumChannels;
@@ -1656,6 +1785,8 @@ TONE3000Processor::PreparedBlockModel TONE3000Processor::prepareBlockModelOffThr
     out.namEngine.reset();
     out.convolverMono.reset();
     out.convolverStereo.reset();
+    out.irTailMono.reset();
+    out.irTailStereo.reset();
   }
 
   return out;
@@ -1813,8 +1944,17 @@ void TONE3000Processor::releaseChainEditFadeWhenLoadsSettle() {
         juce::Thread::sleep(60);
 
       juce::ScopedLock lock(processor.chainMutex);
-      if (processor.chainEditFadeHoldGeneration.load() == generation)
+      if (processor.chainEditFadeHoldGeneration.load() == generation) {
         processor.chainEditFadePending.store(false);
+        // Request-to-release time of this restore's mute (see
+        // getLastChainEditMute).
+        const int mutedMs = static_cast<int>(juce::Time::getMillisecondCounter() -
+                                             processor.chainEditFadeStartMs.load());
+        processor.lastChainEditMuteMs.store(mutedMs);
+        processor.lastChainEditMuteWaitedOnLoads.store(loadsQueued);
+        juce::Logger::writeToLog("[ChainEdit] Output muted for " + juce::String(mutedMs) +
+                                 " ms" + (loadsQueued ? " (waited on model loads)" : ""));
+      }
       return jobHasFinished;
     }
   };
@@ -1873,8 +2013,8 @@ void TONE3000Processor::applyPreparedModelToChainBlock(ChainBlock& block, ChainB
   // A restore-time prepare can race prepareToPlay: the engine may have been
   // sized off a stale (or defaulted) host config, and prepareChain can't have
   // covered it (the engine wasn't on the block yet). Re-prepare before it
-  // goes live; feeding an engine more frames than it was prepared for is what
-  // used to silently kill blocks on relaunch ("Processing failed").
+  // goes live, so the engine is never fed more frames per call than it was
+  // prepared for.
   const int requiredBlockSize = chainDomainBlockSize();
   if (prepared.namEngine != nullptr && prepared.preparedBlockSize < requiredBlockSize) {
     juce::Logger::writeToLog("[ModelLoader] Chain domain drifted during prepare (block " +
@@ -1911,6 +2051,8 @@ void TONE3000Processor::applyPreparedModelToChainBlock(ChainBlock& block, ChainB
     std::swap(block.namEngine, prepared.namEngine);            // new engine in, old out
     std::swap(block.convolverMono, prepared.convolverMono);    // null in, any old IR out
     std::swap(block.convolverStereo, prepared.convolverStereo);
+    std::swap(block.irTailMono, prepared.irTailMono);
+    std::swap(block.irTailStereo, prepared.irTailStereo);
     block.irNumChannels = 1;
     block.irLengthBaseSamples = 0;
     block.irIsLong = false;
@@ -1940,6 +2082,8 @@ void TONE3000Processor::applyPreparedModelToChainBlock(ChainBlock& block, ChainB
     std::swap(block.namEngine, prepared.namEngine);            // null in, any old NAM out
     std::swap(block.convolverMono, prepared.convolverMono);
     std::swap(block.convolverStereo, prepared.convolverStereo);
+    std::swap(block.irTailMono, prepared.irTailMono);
+    std::swap(block.irTailStereo, prepared.irTailStereo);
     block.irNumChannels = prepared.irNumChannels;
     block.irLengthBaseSamples = prepared.irLengthBaseSamples;
 
@@ -2006,8 +2150,8 @@ void TONE3000Processor::applyPreparedModelToChainBlock(ChainBlock& block, ChainB
   // through the wet-only mute gain; the dry share of the user's mix held
   // steady the whole time, so the un-processed input is never exposed. A
   // bypass-shaped entry (fresh block, or the fade never engaged) crossfades
-  // in from dry via wetFadeGain, exactly as before.
-  block.swapWetMuteGain.reset(chainSampleRate(), kWetFadeSeconds);
+  // in from dry via wetFadeGain.
+  block.swapWetMuteGain.reset(chainSampleRate(), kSwitchFadeSeconds);
   if (muteWetSwap) {
     // wetFadeGain stayed at 1 through the whole swap (the audio thread owns
     // it and it wasn't part of this fade); leave it alone so a concurrent

@@ -1,11 +1,12 @@
-// Local file loading (loadLocalTone for drops, loadLocalTonePath for the
-// tile menus' file pickers): load-time validation (NAM files must be A2),
-// and that accepted files ride the normal load pipeline as `local` blocks:
-// background load from the content-addressed stash (no network), IR mix
-// defaults by kernel length, folder loads as one multi-model tone whose
-// full model list survives switches.
+// Local file loading (loadLocalTonePath for the UI's drops and file pickers,
+// loadLocalToneUrls for the iOS document picker, loadLocalTone as the
+// byte-array form of the same pipeline): load-time validation (NAM files
+// must be A2), and that accepted files ride the normal load pipeline as
+// `local` blocks: background load from the content-addressed stash (no
+// network), IR mix defaults by kernel length, folder loads as one
+// multi-model tone whose full model list survives switches.
 //
-// Note: both entry points write their stash into the real app-data
+// The entry points write their stash into the real app-data
 // LocalModels folder. The names are content hashes, so repeated runs reuse
 // the same few small files (and the week-based GC clears them eventually).
 
@@ -25,8 +26,8 @@
 
 namespace {
 
-// fileEntry / testFileEntry / filesOf (the { name, data } entries the UI
-// ships) live in chain_test_helpers.h.
+// fileEntry / testFileEntry / filesOf (the { name, data } entries
+// loadLocalTone takes) live in chain_test_helpers.h.
 
 // First tone block of the (mono) chain, or void when none.
 juce::var firstToneBlock(TONE3000Processor& proc) {
@@ -257,9 +258,9 @@ TEST(LocalLoadTest, SnapshotNamExposesNoKnobs) {
   EXPECT_FALSE(proc.setBlockNamParam(res["blockId"].toString().toStdString(), 0, 1.0));
 }
 
-// The tile's glyph: a local tone carries the catalog `gear` id when native
-// could infer one from the file, and no `gear` at all otherwise (the UI then
-// keeps its generic file icon). Folders take the first file's answer.
+// The tile's glyph: a local tone carries the catalog `gear` id when the
+// processor can infer one from the file, and no `gear` at all otherwise (the
+// UI then keeps its generic file icon). Folders take the first file's answer.
 TEST(LocalLoadTest, GearIsInferredFromNamMetadataAndIrLength) {
   const auto gearOf = [](const juce::String& title, const juce::Array<juce::var>& files) {
     TONE3000Processor proc;
@@ -326,10 +327,10 @@ TEST(LocalLoadTest, RejectsBadFilesAndSkipsThemInFolders) {
   EXPECT_EQ(firstToneBlock(proc)["tone"]["models"].size(), 1);
 }
 
-// loadLocalTonePath: the tile menus' Load File / Load Folder pickers. Same
-// pipeline as loadLocalTone but fed from disk paths (native FileChooser
-// results); the folder rules (majority extension, natural order, title from
-// the folder name) live natively here instead of in the web UI.
+// loadLocalTonePath: the UI's drops and the tile menus' Load File / Load
+// Folder pickers. Same pipeline as loadLocalTone but fed from disk paths; a
+// directory loads by the folder rules (majority extension, natural order,
+// title from the folder name).
 
 TEST(LocalLoadTest, PathLoadsSingleFileAndSwapsInPlace) {
   TONE3000Processor proc;
@@ -353,6 +354,116 @@ TEST(LocalLoadTest, PathLoadsSingleFileAndSwapsInPlace) {
   EXPECT_EQ(block["blockId"].toString(), blockId);
   EXPECT_EQ(block["tone"]["format"].toString(), juce::String("ir"));
   EXPECT_EQ(block["tone"]["title"].toString(), juce::String("cab-ir-test"));
+}
+
+namespace {
+
+// A solid-colour cover image file, in the format its extension names.
+void writeCover(const juce::File& file, int width, int height, juce::Colour colour) {
+  juce::Image cover(juce::Image::RGB, width, height, true);
+  cover.clear(cover.getBounds(), colour);
+  juce::FileOutputStream out(file);
+  auto* format = juce::ImageFileFormat::findImageFormatForFileExtension(file);
+  ASSERT_TRUE(out.openedOk() && format != nullptr && format->writeImageToStream(cover, out));
+}
+
+// The stash copy a tone summary's `local_image` names.
+juce::File artworkOf(const juce::var& tone) {
+  return juce::URL(tone["local_image"].toString()).getLocalFile();
+}
+
+}  // namespace
+
+TEST(LocalLoadTest, FolderArtworkIsStashedAsSmallJpegAndReopensFromPreset) {
+  juce::TemporaryFile temp;
+  const auto folder = temp.getFile().getChildFile("My Pack");
+  const auto presets = temp.getFile().getChildFile("Presets");
+  for (const auto* model : {"a2-amp-test.nam", "cab-ir-test.wav"}) {
+    SCOPED_TRACE(model);
+    ASSERT_TRUE(folder.createDirectory());
+    ASSERT_TRUE(testFile(model).copyFileTo(folder.getChildFile(model)));
+    // `folder` outranks `cover`, and names match whatever their case.
+    writeCover(folder.getChildFile("cover.jpg"), 64, 64, juce::Colours::blue);
+    writeCover(folder.getChildFile("Folder.PNG"), 1200, 900, juce::Colours::orange);
+
+    juce::String presetId;
+    juce::File stash;
+    {
+      TONE3000Processor proc;
+      proc.setPresetStoreForTesting(presets);
+      ASSERT_TRUE(proc.loadLocalTonePath(folder)["error"].isVoid());
+      ASSERT_TRUE(waitForChainLoaded(proc));
+      const auto tone = firstToneBlock(proc)["tone"];
+      EXPECT_EQ(tone["images"].size(), 0);
+      stash = artworkOf(tone);
+      ASSERT_TRUE(stash.existsAsFile());
+      EXPECT_EQ(stash.getFileExtension(), juce::String(".jpg"));
+      const auto image = juce::ImageFileFormat::loadFrom(stash);
+      ASSERT_EQ(image.getBounds(), juce::Rectangle<int>(512, 512));
+      const auto centre = image.getPixelAt(256, 256);
+      EXPECT_GT(centre.getRed(), 200);
+      EXPECT_LT(centre.getBlue(), 60);
+      presetId = proc.savePreset("Folder cover")["id"].toString();
+      ASSERT_TRUE(presetId.isNotEmpty());
+    }
+
+    // Neither the source folder nor the stash copy is needed to reopen it.
+    ASSERT_TRUE(folder.deleteRecursively());
+    ASSERT_TRUE(stash.deleteFile());
+    TONE3000Processor reopened;
+    reopened.setPresetStoreForTesting(presets);
+    ASSERT_TRUE(reopened.loadPreset(presetId));
+    ASSERT_TRUE(waitForChainLoaded(reopened));
+    EXPECT_EQ(artworkOf(firstToneBlock(reopened)["tone"]), stash);
+    EXPECT_TRUE(stash.existsAsFile());
+  }
+}
+
+TEST(LocalLoadTest, OnlyArtworkAnImportWritesIsAccepted) {
+  const auto accepted = [](int side, const char* name) {
+    juce::TemporaryFile temp(name);
+    writeCover(temp.getFile(), side, side, juce::Colours::orange);
+    juce::MemoryBlock bytes;
+    EXPECT_TRUE(temp.getFile().loadFileAsData(bytes));
+    return TONE3000Processor::isLocalArtwork(bytes.getData(), bytes.getSize());
+  };
+  EXPECT_TRUE(accepted(512, "cover.jpg"));
+  EXPECT_FALSE(accepted(513, "cover.jpg"));
+  EXPECT_FALSE(accepted(512, "cover.png"));
+  EXPECT_FALSE(TONE3000Processor::isLocalArtwork(nullptr, 0));
+
+  // A stored URL only ever names a file inside the stash.
+  const juce::String outside = juce::URL(testFile("cab-ir-test.wav")).toString(false);
+  EXPECT_EQ(TONE3000Processor::localArtworkFile(outside), juce::File());
+}
+
+TEST(LocalLoadTest, MissingNestedOrBrokenFolderArtworkLeavesTheModelAvailableForMatching) {
+  juce::TemporaryFile temp;
+  const auto folder = temp.getFile();
+  const auto nested = folder.getChildFile("cab");
+  ASSERT_TRUE(nested.createDirectory());
+  const auto ir = nested.getChildFile("cab.wav");
+  ASSERT_TRUE(testFile("cab-ir-test.wav").copyFileTo(ir));
+  writeCover(nested.getChildFile("folder.png"), 2, 2, juce::Colours::orange);
+  TONE3000Processor proc;
+  std::string blockId;
+  const auto expectFallback = [&](const juce::File& source) {
+    const auto loaded = proc.loadLocalTonePath(source, blockId);
+    ASSERT_TRUE(loaded["error"].isVoid());
+    blockId = loaded["blockId"].toString().toStdString();
+    ASSERT_TRUE(waitForChainLoaded(proc));
+    const auto tone = firstToneBlock(proc)["tone"];
+    EXPECT_EQ(tone["gear"].toString(), juce::String("cab"));
+    EXPECT_TRUE(tone["local_image"].isVoid());
+    EXPECT_TRUE(tone["models"][0]["content_hash"].toString().startsWith("ir-content-v1:"));
+  };
+  expectFallback(folder);
+  juce::MemoryBlock png;
+  ASSERT_TRUE(nested.getChildFile("folder.png").loadFileAsData(png));
+  ASSERT_GT(png.getSize(), 24u);
+  ASSERT_TRUE(folder.getChildFile("folder.png").replaceWithData(png.getData(), 24));
+  expectFallback(folder);
+  expectFallback(ir);  // Load File ignores the image beside the IR.
 }
 
 TEST(LocalLoadTest, PathLoadsFolderMajorityExtensionInNaturalOrder) {
@@ -610,22 +721,32 @@ TEST(LocalLoadTest, EnsureWritableDirCreatesHealsAndPreservesEvidence) {
 
 // Artwork for local models: the image embedded in the .nam's metadata.image
 // (a data URL, as NAMTRIX writes it) or, failing that, a same-named image
-// beside a model. Either is copied into the NAMTRIX Player artwork cache by
-// content hash and shipped as the tone's image; a malformed one never stops
-// the model loading.
+// beside a model. Either becomes the same small JPEG in the local-model
+// stash as a folder's cover image and is shipped as the tone's local_image;
+// a malformed one never stops the model loading.
 
 namespace {
 
-juce::File artworkCacheDirForTest() {
-  juce::File base = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory);
-#if JUCE_MAC
-  base = base.getChildFile("Application Support");
-#endif
-  return base.getChildFile("NAMTRIX Player").getChildFile("Artwork");
+// A URL that names a file in the local-model stash.
+bool inStash(const juce::String& url) {
+  return url.isNotEmpty() && TONE3000Processor::localArtworkFile(url) != juce::File();
+}
+
+// The centre pixel of the artwork a URL names (transparent black when it
+// doesn't decode). Artwork is re-encoded, so tests compare colours, not bytes.
+juce::Colour centreOf(const juce::String& url) {
+  const juce::Image image = juce::ImageFileFormat::loadFrom(juce::URL(url).getLocalFile());
+  return image.isValid() ? image.getPixelAt(image.getWidth() / 2, image.getHeight() / 2)
+                         : juce::Colour();
+}
+
+bool sameColour(juce::Colour a, juce::Colour b) {
+  return std::abs(a.getRed() - b.getRed()) < 24 && std::abs(a.getGreen() - b.getGreen()) < 24 &&
+         std::abs(a.getBlue() - b.getBlue()) < 24;
 }
 
 // A solid square, encoded. Colours are per test: tests run in parallel
-// processes and share the cache, so one that deletes its file must own it.
+// processes and share the stash, so one that deletes its file must own it.
 juce::MemoryBlock encodedSquare(juce::Colour colour, bool png, int side = 64) {
   juce::Image image(juce::Image::RGB, side, side, true);
   image.clear(image.getBounds(), colour);
@@ -656,10 +777,9 @@ juce::var namEntry(const juce::String& name, const std::string& json) {
   return fileEntry(name, juce::Base64::toBase64(json.data(), json.size()));
 }
 
-// The tone's shipped image URL (what the block card and tile draw), or "".
+// The tone's shipped artwork URL (what the block card and tile draw), or "".
 juce::String artworkOf(TONE3000Processor& proc) {
-  const juce::var images = firstToneBlock(proc)["tone"]["images"];
-  return images.isArray() && images.size() > 0 ? images[0].toString() : juce::String();
+  return firstToneBlock(proc)["tone"]["local_image"].toString();
 }
 
 juce::File freshDir(const juce::String& name) {
@@ -681,50 +801,46 @@ void writeBytes(const juce::File& file, const juce::MemoryBlock& bytes) {
 
 }  // namespace
 
-TEST(LocalArtworkTest, EmbeddedJpegIsCachedOnceAndShown) {
-  const auto jpeg = encodedSquare(juce::Colour(0xffd03020), false);
-  const std::string nam = namWithImage(dataUrlOf(jpeg, "image/jpeg"));
+TEST(LocalArtworkTest, EmbeddedJpegIsStashedAndShown) {
+  const juce::Colour colour(0xffd03020);
+  const std::string nam = namWithImage(dataUrlOf(encodedSquare(colour, false), "image/jpeg"));
 
-  juce::File cached;
+  juce::String url;
   {
     TONE3000Processor proc;
     const juce::var res = proc.loadLocalTone("embedded", filesOf({namEntry("embedded.nam", nam)}));
     EXPECT_TRUE(res["error"].isVoid()) << res["error"].toString().toStdString();
     ASSERT_TRUE(waitForChainLoaded(proc));
 
-    const juce::String url = artworkOf(proc);
+    url = artworkOf(proc);
     ASSERT_TRUE(url.isNotEmpty()) << "embedded image was not picked up";
-    cached = juce::URL(url).getLocalFile();
-    EXPECT_EQ(cached.getParentDirectory(), artworkCacheDirForTest());
-    EXPECT_EQ(cached.getFileExtension(), juce::String(".jpg"));
-    juce::MemoryBlock onDisk;
-    ASSERT_TRUE(cached.loadFileAsData(onDisk));
-    EXPECT_EQ(onDisk, jpeg) << "the cache holds the embedded bytes as they are";
+    EXPECT_TRUE(inStash(url));
+    EXPECT_EQ(juce::URL(url).getLocalFile().getFileExtension(), juce::String(".jpg"));
+    EXPECT_EQ(firstToneBlock(proc)["tone"]["images"].size(), 0) << "images is catalog artwork only";
+    EXPECT_TRUE(sameColour(centreOf(url), colour));
   }
 
-  // Written only when missing: a second load of the same image reuses the
-  // file untouched.
-  const juce::Time old(2020, 0, 1, 0, 0);
-  ASSERT_TRUE(cached.setLastModificationTime(old));
+  // Named by content: a second load of the same image lands on the same file.
   TONE3000Processor proc;
   proc.loadLocalTone("embedded", filesOf({namEntry("embedded.nam", nam)}));
   ASSERT_TRUE(waitForChainLoaded(proc));
-  EXPECT_EQ(juce::URL(artworkOf(proc)).getLocalFile(), cached);
-  EXPECT_EQ(cached.getLastModificationTime(), old);
+  EXPECT_EQ(artworkOf(proc), url);
 }
 
-TEST(LocalArtworkTest, EmbeddedPngIsCachedAndShown) {
-  const auto png = encodedSquare(juce::Colour(0xff20b040), true);
+TEST(LocalArtworkTest, EmbeddedPngIsStashedAndShown) {
+  const juce::Colour colour(0xff20b040);
+  const auto png = encodedSquare(colour, true);
   TONE3000Processor proc;
   proc.loadLocalTone("png", filesOf({namEntry("png.nam", namWithImage(dataUrlOf(png, "image/png")))}));
   ASSERT_TRUE(waitForChainLoaded(proc));
 
   const juce::File cached = juce::URL(artworkOf(proc)).getLocalFile();
   ASSERT_TRUE(cached.existsAsFile());
-  EXPECT_EQ(cached.getFileExtension(), juce::String(".png"));
+  EXPECT_EQ(cached.getFileExtension(), juce::String(".jpg"));  // the stash keeps JPEGs
   const juce::Image image = juce::ImageFileFormat::loadFrom(cached);
   ASSERT_TRUE(image.isValid());
-  EXPECT_EQ(image.getWidth(), 64);
+  EXPECT_EQ(image.getWidth(), 64);  // never upscaled
+  EXPECT_TRUE(sameColour(centreOf(artworkOf(proc)), colour));
 }
 
 TEST(LocalArtworkTest, SameNamedImageBesideTheModelIsUsed) {
@@ -742,8 +858,8 @@ TEST(LocalArtworkTest, SameNamedImageBesideTheModelIsUsed) {
     const juce::File cached = juce::URL(artworkOf(proc)).getLocalFile();
     ASSERT_TRUE(cached.existsAsFile()) << "sidecar image was not picked up";
     // Copied, not referenced in place: the model's folder can move.
-    EXPECT_EQ(cached.getParentDirectory(), artworkCacheDirForTest());
-    EXPECT_TRUE(juce::ImageFileFormat::loadFrom(cached).isValid());
+    EXPECT_TRUE(inStash(artworkOf(proc)));
+    EXPECT_TRUE(sameColour(centreOf(artworkOf(proc)), juce::Colour(0xff3050d0)));
     dir.deleteRecursively();
   }
 
@@ -752,15 +868,12 @@ TEST(LocalArtworkTest, SameNamedImageBesideTheModelIsUsed) {
     const auto dir = freshDir("sidecar-folder");
     ASSERT_TRUE(testFile("a2-amp-test.nam").copyFileTo(dir.getChildFile("amp 1.nam")));
     ASSERT_TRUE(testFile("a2-amp-cab-test.nam").copyFileTo(dir.getChildFile("amp 2.nam")));
-    const auto png = encodedSquare(juce::Colour(0xff30a0a0), true);
-    writeBytes(dir.getChildFile("amp 2.png"), png);
+    writeBytes(dir.getChildFile("amp 2.png"), encodedSquare(juce::Colour(0xff30a0a0), true));
 
     TONE3000Processor proc;
     proc.loadLocalTonePath(dir, {});
     ASSERT_TRUE(waitForChainLoaded(proc));
-    juce::MemoryBlock onDisk;
-    ASSERT_TRUE(juce::URL(artworkOf(proc)).getLocalFile().loadFileAsData(onDisk));
-    EXPECT_EQ(onDisk, png);
+    EXPECT_TRUE(sameColour(centreOf(artworkOf(proc)), juce::Colour(0xff30a0a0)));
     dir.deleteRecursively();
   }
 
@@ -775,8 +888,9 @@ TEST(LocalArtworkTest, SameNamedImageBesideTheModelIsUsed) {
   }
 }
 
-TEST(LocalArtworkTest, EmbeddedImageWinsOverSidecar) {
-  const auto embedded = encodedSquare(juce::Colour(0xffd03020), false);
+TEST(LocalArtworkTest, EmbeddedImageWinsOverSidecarAndFolderCover) {
+  const juce::Colour embeddedColour(0xffd03020);
+  const auto embedded = encodedSquare(embeddedColour, false);
   const auto sidecar = encodedSquare(juce::Colour(0xff8040c0), true);
 
   {
@@ -787,26 +901,36 @@ TEST(LocalArtworkTest, EmbeddedImageWinsOverSidecar) {
     TONE3000Processor proc;
     proc.loadLocalTonePath(dir.getChildFile("amp.nam"), {});
     ASSERT_TRUE(waitForChainLoaded(proc));
-    juce::MemoryBlock onDisk;
-    ASSERT_TRUE(juce::URL(artworkOf(proc)).getLocalFile().loadFileAsData(onDisk));
-    EXPECT_EQ(onDisk, embedded);
+    EXPECT_TRUE(sameColour(centreOf(artworkOf(proc)), embeddedColour));
     dir.deleteRecursively();
   }
 
   {
-    // Folder: a later model's embedded image beats an earlier model's sidecar.
+    // Folder: a later model's embedded image beats an earlier model's
+    // sidecar and the folder's cover image.
     const auto dir = freshDir("both-folder");
     ASSERT_TRUE(testFile("a2-amp-test.nam").copyFileTo(dir.getChildFile("a.nam")));
     writeBytes(dir.getChildFile("a.png"), sidecar);
+    writeBytes(dir.getChildFile("folder.png"), encodedSquare(juce::Colour(0xff20f020), true));
     writeBytes(dir.getChildFile("b.nam"), namWithImage(dataUrlOf(embedded, "image/jpeg")));
     TONE3000Processor proc;
     proc.loadLocalTonePath(dir, {});
     ASSERT_TRUE(waitForChainLoaded(proc));
-    juce::MemoryBlock onDisk;
-    ASSERT_TRUE(juce::URL(artworkOf(proc)).getLocalFile().loadFileAsData(onDisk));
-    EXPECT_EQ(onDisk, embedded);
+    EXPECT_TRUE(sameColour(centreOf(artworkOf(proc)), embeddedColour));
     dir.deleteRecursively();
   }
+}
+
+TEST(LocalArtworkTest, FolderCoverWinsOverSidecar) {
+  const auto dir = freshDir("cover-and-sidecar");
+  ASSERT_TRUE(testFile("a2-amp-test.nam").copyFileTo(dir.getChildFile("a.nam")));
+  writeBytes(dir.getChildFile("a.png"), encodedSquare(juce::Colour(0xff8040c0), true));
+  writeBytes(dir.getChildFile("cover.jpg"), encodedSquare(juce::Colour(0xff20f020), false));
+  TONE3000Processor proc;
+  proc.loadLocalTonePath(dir, {});
+  ASSERT_TRUE(waitForChainLoaded(proc));
+  EXPECT_TRUE(sameColour(centreOf(artworkOf(proc)), juce::Colour(0xff20f020)));
+  dir.deleteRecursively();
 }
 
 TEST(LocalArtworkTest, MalformedArtworkStillLoadsTheModel) {
@@ -837,9 +961,10 @@ TEST(LocalArtworkTest, MalformedArtworkStillLoadsTheModel) {
   }
 }
 
-TEST(LocalArtworkTest, MissingCachedArtworkIsRederivedOnRestore) {
-  // A colour no other test uses: this one deletes its cached file.
-  const auto jpeg = encodedSquare(juce::Colour(0xff10e0f0), false);
+TEST(LocalArtworkTest, MissingStashCopyComesBackOnRestore) {
+  // A colour no other test uses: this one deletes its stash file.
+  const juce::Colour colour(0xff10e0f0);
+  const auto jpeg = encodedSquare(colour, false);
   const std::string nam = namWithImage(dataUrlOf(jpeg, "image/jpeg"));
 
   juce::MemoryBlock saved;
@@ -859,16 +984,14 @@ TEST(LocalArtworkTest, MissingCachedArtworkIsRederivedOnRestore) {
   restored.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
   ASSERT_TRUE(waitForChainLoaded(restored));
   const juce::String url = artworkOf(restored);
-  ASSERT_TRUE(url.isNotEmpty()) << "artwork was not re-derived from the model";
+  ASSERT_TRUE(url.isNotEmpty()) << "artwork did not come back";
   EXPECT_EQ(juce::URL(url).getLocalFile(), cached);
-  juce::MemoryBlock onDisk;
-  ASSERT_TRUE(cached.loadFileAsData(onDisk));
-  EXPECT_EQ(onDisk, jpeg);
+  EXPECT_TRUE(sameColour(centreOf(url), colour));
 }
 
-TEST(LocalArtworkTest, NoArtworkToRederiveLeavesThePlaceholder) {
-  // A sidecar can't be re-derived (the original folder isn't known), so a
-  // restored chain whose copy is gone ships no image instead of a dead URL.
+TEST(LocalArtworkTest, SidecarArtworkTravelsInSavedState) {
+  // The saved state carries the artwork's bytes, so neither the model's
+  // folder nor the stash copy is needed to show it again.
   const auto dir = freshDir("sidecar-gone");
   ASSERT_TRUE(testFile("a2-amp-test.nam").copyFileTo(dir.getChildFile("plexi.nam")));
   writeBytes(dir.getChildFile("plexi.png"), encodedSquare(juce::Colour(0xfff0e010), true));
@@ -890,7 +1013,48 @@ TEST(LocalArtworkTest, NoArtworkToRederiveLeavesThePlaceholder) {
   restored.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
   ASSERT_TRUE(waitForChainLoaded(restored));
   EXPECT_TRUE(static_cast<bool>(firstToneBlock(restored)["loaded"]));
-  EXPECT_TRUE(artworkOf(restored).isEmpty());
+  EXPECT_EQ(juce::URL(artworkOf(restored)).getLocalFile(), cached);
+  EXPECT_TRUE(sameColour(centreOf(artworkOf(restored)), juce::Colour(0xfff0e010)));
+}
+
+TEST(LocalArtworkTest, LostArtworkIsRederivedOnTheNextModelLoad) {
+  // No saved state to restore from: the stash copy is deleted under a live
+  // block. The next model load finds it gone and re-derives it from the
+  // model, or from the image beside the model's original file.
+  const auto dir = freshDir("rederive");
+  writeBytes(dir.getChildFile("a.nam"), namWithImage(dataUrlOf(encodedSquare(juce::Colour(0xffe02090), false), "image/jpeg")));
+  ASSERT_TRUE(testFile("a2-amp-cab-test.nam").copyFileTo(dir.getChildFile("b.nam")));
+  writeBytes(dir.getChildFile("b.png"), encodedSquare(juce::Colour(0xff2090e0), true));
+
+  TONE3000Processor proc;
+  ASSERT_TRUE(proc.loadLocalTonePath(dir, {})["error"].isVoid());
+  ASSERT_TRUE(waitForChainLoaded(proc));
+  const juce::String first = artworkOf(proc);
+  ASSERT_TRUE(sameColour(centreOf(first), juce::Colour(0xffe02090)));
+
+  const auto switchTo = [&](int index) {
+    const juce::var block = firstToneBlock(proc);
+    const juce::var model = block["tone"]["models"][index];
+    ASSERT_TRUE(proc.switchModel(block["blockId"].toString().toStdString(),
+                                 static_cast<int>(model["id"]), model));
+    // A switch keeps `loaded` (the old engine plays on until the new one
+    // lands), so it is over when the block stops reporting modelLoading.
+    const auto deadline = juce::Time::getMillisecondCounter() + 20000;
+    while (static_cast<bool>(firstToneBlock(proc)["modelLoading"]) &&
+           juce::Time::getMillisecondCounter() < deadline)
+      juce::Thread::sleep(20);
+    ASSERT_FALSE(static_cast<bool>(firstToneBlock(proc)["modelLoading"]));
+  };
+
+  // Gone while the stash copy is missing: b's image, found beside b.nam.
+  ASSERT_TRUE(juce::URL(first).getLocalFile().deleteFile());
+  switchTo(1);
+  EXPECT_TRUE(sameColour(centreOf(artworkOf(proc)), juce::Colour(0xff2090e0)));
+
+  // Present again: switching back keeps it.
+  switchTo(0);
+  EXPECT_TRUE(sameColour(centreOf(artworkOf(proc)), juce::Colour(0xff2090e0)));
+  dir.deleteRecursively();
 }
 
 TEST(LocalArtworkTest, EmbeddedImageDoesNotChangeTheSound) {
@@ -1020,10 +1184,10 @@ TEST(LocalArtworkTest, DroppedPhotoIsSavedIntoTheNamFile) {
     edited.erase(at, end - at);
     EXPECT_TRUE(edited == original) << "the rest of the file changed";
 
-    // On the tile now, from the artwork cache.
+    // On the tile now, from the stash.
     cached = juce::URL(artworkOf(proc)).getLocalFile();
     ASSERT_TRUE(cached.existsAsFile());
-    EXPECT_EQ(cached.getParentDirectory(), artworkCacheDirForTest());
+    EXPECT_TRUE(inStash(artworkOf(proc)));
     EXPECT_TRUE(static_cast<bool>(firstToneBlock(proc)["loaded"]));
     proc.getStateInformation(saved);
   }
@@ -1035,8 +1199,8 @@ TEST(LocalArtworkTest, DroppedPhotoIsSavedIntoTheNamFile) {
     EXPECT_EQ(juce::URL(artworkOf(proc)).getLocalFile(), cached);
   }
 
-  // The saved state carries the new file's bytes: with the cache cleared,
-  // a restore re-derives the photo from them.
+  // The saved state carries the photo: with the stash copy gone, a restore
+  // still shows it.
   ASSERT_TRUE(cached.deleteFile());
   TONE3000Processor restored;
   restored.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));

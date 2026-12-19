@@ -26,6 +26,8 @@ public:
     virtual ~Listener() = default;
     virtual void audioDeviceChanged() {}
     virtual void midiMapChanged() {}
+    // A MIDI control mapped to the tuner fired: open or close the screen.
+    virtual void tunerToggleRequested() {}
   };
   void addListener(Listener* l) { listeners.add(l); }
   void removeListener(Listener* l) { listeners.remove(l); }
@@ -51,6 +53,12 @@ public:
   // { savedTo: file name } or a user-facing { error }.
   virtual juce::var embedLocalArtwork(const std::string& blockId, const juce::File& image) = 0;
   virtual bool swapTone(const std::string& blockId, const juce::String& toneJson) = 0;
+  // Audition (see ToneAudition): play a tone at `targetId` (an insert slot
+  // or a tone block) without making it part of the chain, then keep it or
+  // put the chain back. Each says whether it applied.
+  virtual bool beginAudition(const juce::String& toneJson, const std::string& targetId) = 0;
+  virtual bool commitAudition() = 0;
+  virtual bool cancelAudition() = 0;
   virtual bool refreshToneMetadata(const juce::String& toneJson) = 0;
   virtual bool switchModel(const std::string& blockId, int modelId, const juce::var& model) = 0;
   virtual bool retryModelLoad(const std::string& blockId) = 0;
@@ -64,8 +72,12 @@ public:
   virtual bool swapChains() = 0;
   virtual bool setChainBranch(const juce::String& side, const std::string& afterBlockId) = 0;
   virtual bool clearChainBranch() = 0;
+  virtual bool setChainMerge(const juce::String& side, const std::string& afterBlockId) = 0;
+  virtual bool clearChainMerge() = 0;
   virtual void setStereoMode(bool enabled) = 0;
   virtual void setInputMode(const juce::String& mode) = 0;
+  // Spread before the chain (true) or after it (see Processor.h, setSpreadPre).
+  virtual void setSpreadPre(bool pre) = 0;
   virtual void setActiveEditChain(const juce::String& side) = 0;
   virtual void setNamSlimSizeDefault(double slimSize) = 0;
   virtual void setMultiCore(bool enabled) = 0;
@@ -82,6 +94,7 @@ public:
   // namParamSpecs. `value` is in the knob's own units; native clamps it to the
   // spec and rounds switches to a whole index.
   virtual bool setBlockNamParam(const std::string& blockId, int index, double value) = 0;
+  virtual bool setBlockIrStereo(const std::string& blockId, bool stereo) = 0;
   virtual bool setBlockEqBand(const std::string& blockId, int bandIndex, const juce::var& band) = 0;
   virtual bool setBlockEqEnabled(const std::string& blockId, bool enabled) = 0;
   virtual bool setBlockEqPre(const std::string& blockId, bool pre) = 0;
@@ -96,6 +109,16 @@ public:
   virtual bool renamePreset(const juce::String& presetId, const juce::String& newName) = 0;
   virtual bool deletePreset(const juce::String& presetId) = 0;
   virtual bool movePreset(const juce::String& presetId, int delta) = 0;
+
+  // Completion runs on the message thread. File work runs in the background.
+  using PresetTransferDone = std::function<void(juce::Result)>;
+  virtual void exportPresetBackup(const juce::File&, PresetTransferDone done) {
+    done(juce::Result::fail("Preset backup is unavailable in this preview."));
+  }
+  // Backup ZIPs and preset files; their presets are added.
+  virtual void importPresets(const juce::Array<juce::URL>&, PresetTransferDone done) {
+    done(juce::Result::fail("Preset backup is unavailable in this preview."));
+  }
 
   // Audio device settings (standalone only; void var elsewhere)
   virtual juce::var getAudioDeviceState() = 0;
@@ -126,6 +149,7 @@ public:
   // Meters / tuner / auto-measure
   virtual juce::var getMeterLevels() = 0;
   virtual void setTunerEnabled(bool enabled) = 0;
+  virtual void setTunerMuted(bool muted) = 0;
   virtual juce::var getTunerReading() = 0;
   virtual void startAutoBalance() = 0;
   virtual void cancelAutoBalance() = 0;
@@ -137,7 +161,8 @@ public:
   // Misc
   virtual juce::String pluginVersion() = 0;
   virtual juce::String uniqueDeviceId() = 0;
-  // Bearer token for native model downloads (kept in sync by ToneSession).
+  // Bearer token for native model downloads (kept in sync by ToneSession);
+  // only ever sent to the configured API origin.
   virtual void setAccessToken(const juce::String& token) = 0;
   virtual void copyToClipboard(const juce::String& text) = 0;
   virtual bool copyLogs() = 0;

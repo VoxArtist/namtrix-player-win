@@ -4,15 +4,26 @@
 
 #include <juce_core/juce_core.h>
 
+#include <iterator>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace t3k::ui {
 
-enum class ChainSide { left, right };
+// The lanes of the chain, in signal order: `head` (shared, ahead of a
+// branch), the `left` and `right` chains (left alone in mono mode), `tail`
+// (shared, after a merge).
+enum class ChainSide { head, left, right, tail };
+inline constexpr ChainSide kChainSides[] = {ChainSide::head, ChainSide::left, ChainSide::right, ChainSide::tail};
+inline constexpr size_t kNumLanes = std::size(kChainSides);
+// The two parallel chains.
+inline bool isChain(ChainSide side) { return side == ChainSide::left || side == ChainSide::right; }
 juce::String toString(ChainSide side);
 ChainSide chainSideFromString(const juce::String& s);
+// A lane's accessible name. The Left chain is "Chain" while it is the only
+// one (mono mode).
+juce::String laneName(ChainSide side, bool stereo);
 
 // How a stereo source feeds the chain (see Processor.h, InputMode). `stereo`
 // is the natural routing for the chain mode (a mono chain sums L+R; stereo
@@ -76,6 +87,12 @@ struct NamParamSpec {
 
   bool isSwitch() const { return type == "switch"; }
 };
+// How an IR block runs its file (the processor's `irImage`): in stereo, or
+// in mono (the left channel on both sides) and why. Only `stereo` and
+// `monoUser` are the user's choice; the rest are the chain's or the rig's.
+// `none`: not a loaded IR block.
+enum class IrImage { none, stereo, monoUser, monoFile, monoNamAfter, monoStereoChains, monoDualMono, monoOutput };
+IrImage irImageFromString(const juce::String& s);
 
 struct BlockParams {
   bool enabled = true;
@@ -93,7 +110,10 @@ struct BlockParams {
 struct ToneModelRef {
   int id = 0;
   juce::String name;
-  juce::String modelUrl;  // local tones only
+  // Local tones only: the stash copy, and the hash of what it plays
+  // (ToneIdentity finds the file's TONE3000 tone by it; "" when it has none).
+  juce::String modelUrl;
+  juce::String contentHash;
 };
 
 struct ToneUserRef {
@@ -108,7 +128,14 @@ struct ToneSummary {
   juce::String format;
   juce::String gear;
   bool local = false;
-  juce::String image;  // first image only
+  juce::String image;       // first image only
+  // A local tone's own picture (a file URL): the image embedded in its .nam,
+  // its folder's cover image, or the image beside the model.
+  juce::String localImage;
+  // What the tile draws: the tone's own picture first (NAMTRIX: a photo the
+  // user put on the model wins over the TONE3000 tone it matches), TONE3000
+  // artwork otherwise.
+  const juce::String& artwork() const { return localImage.isNotEmpty() ? localImage : image; }
   std::optional<ToneUserRef> user;
   juce::String publishedAt;
   std::vector<ToneModelRef> models;
@@ -122,6 +149,11 @@ struct ToneSummary {
   // Models this plugin loads: A2 for NAM, otherwise models_count.
   int catalogModelCount() const;
   bool isNam() const { return format.equalsIgnoreCase("nam"); }
+  // A TONE3000 tone, with a page, counts and a creator: one loaded from the
+  // catalog, or local files shown as the tone they match (ToneIdentity gives
+  // them its id). `local` says where the models come from; this says what
+  // the tone is.
+  bool inCatalog() const { return !local || id != 0; }
 };
 
 struct ChainItem {
@@ -135,6 +167,7 @@ struct ChainItem {
   bool loadFailed = false;
   bool modelLoading = false;
   bool irLong = false;
+  IrImage irImage = IrImage::none;
   std::optional<double> inputLevelDbu;
   std::optional<double> outputLevelDbu;
   // Knob specs read off the loaded model. Empty for snapshot models and until
@@ -157,9 +190,14 @@ struct ActivePreset {
   juce::String name;
 };
 
-struct ChainBranch {
-  ChainSide side = ChainSide::left;
-  std::string afterBlockId;
+// The rig's routing. A branched rig runs the blocks of `chainHead` once and
+// feeds both chains from them; a merged rig joins the chains and runs the
+// blocks of `chainTail` on the result. `mono`: the chains are summed to one
+// signal at the merge (an amp in the tail, or a mono rig) instead of being
+// placed on a stereo bus by the pans.
+struct ChainBranch {};
+struct ChainMerge {
+  bool mono = false;
 };
 
 struct ChainState {
@@ -168,6 +206,9 @@ struct ChainState {
   bool canRedo = false;
   bool canPasteBlock = false;
   bool atDefault = false;
+  // The tone block playing an auditioned tone, while one is up: in a lane
+  // like any other, but not part of the chain until it is kept.
+  std::string auditionBlockId;
   std::optional<ActivePreset> preset;
   bool stereoEnabled = false;
   ChainSide activeSide = ChainSide::left;
@@ -179,21 +220,63 @@ struct ChainState {
   // source and a stereo rig). The faceplate shows Balance and the stereo
   // output meter, and dims Spread, while this is set.
   bool dualMonoActive = false;
+  // Spread's placement on a mono chain: before the chain (each side of the
+  // double runs the chain on its own voice) or after it.
+  bool spreadPre = false;
+  // An enabled IR block is running in true stereo, so the output is stereo
+  // even on a mono chain. The output meter splits while this is set.
+  bool stereoIrActive = false;
   double namSlimSizeDefault = 0;
   bool multiCore = true;
   double sampleRate = 48000;
   std::vector<ChainItem> chain;
   std::optional<std::vector<ChainItem>> chainRight;
+  // The shared lanes; each is empty unless its routing is set.
+  std::vector<ChainItem> chainHead, chainTail;
   std::optional<ChainBranch> branch;
+  std::optional<ChainMerge> merge;
 
   // The `{ revision, unchanged: true }` short reply.
   static bool isUnchanged(const juce::var& response);
   static ChainState parse(const juce::var& v);
 
   const ChainItem* findBlock(const std::string& blockId) const;
-  // Every tone block across both lanes, left lane first.
+  // The auditioning block, if any.
+  const ChainItem* auditionBlock() const { return auditionBlockId.empty() ? nullptr : findBlock(auditionBlockId); }
+  // The lane holding a block or an empty slot.
+  std::optional<ChainSide> sideOf(const std::string& blockId) const;
+  // Whether a lane is part of the rig: left always, right in stereo mode, a
+  // shared lane while its routing is set.
+  bool live(ChainSide side) const;
+  // More than one lane is live, so a position needs its lane named.
+  bool severalLanes() const;
+  // The lane's items (empty for a lane that is not live).
+  const std::vector<ChainItem>& lane(ChainSide side) const;
+  // Every tone block across the lanes, in signal order.
   std::vector<const ChainItem*> toneBlocks() const;
+  // The tone blocks one chain's signal runs through: the head, that chain,
+  // the tail. MIDI block-power mappings count positions along it.
+  std::vector<const ChainItem*> pathBlocks(ChainSide chain) const;
 };
+
+// What the rig puts on the output bus: the one derivation every view uses
+// (the processor's BusImage, Processor.h). `spreadEnabled` is the Spread
+// power parameter, read live by the view so the plate follows the button
+// without waiting for a chain-state pull. A chain merge keeps `twoChains`;
+// views that care read `ChainState::merge`.
+enum class OutputImage {
+  mono,       // one signal on both channels
+  spread,     // a mono chain doubled by Spread, on a rig that can play it
+  spreadPre,  // the same with Spread before the chain: one voice per side
+  twoVoices,  // a mono chain run once per channel (dual mono)
+  twoChains,  // stereo chains
+};
+inline OutputImage outputImage(const ChainState& chain, bool spreadEnabled) {
+  if (chain.stereoEnabled) return OutputImage::twoChains;
+  if (chain.dualMonoActive) return OutputImage::twoVoices;
+  if (!spreadEnabled || !chain.stereoOutput) return OutputImage::mono;
+  return chain.spreadPre ? OutputImage::spreadPre : OutputImage::spread;
+}
 
 // Payload of `getMeterLevels` (dB, -60 floor).
 struct MeterLevels {
@@ -202,6 +285,7 @@ struct MeterLevels {
   struct Block {
     std::string id;
     float in = -60, out = -60;
+    float outLR[2] = {-60, -60};  // `out` per channel
   };
   std::vector<Block> blocks;
   float cpu = 0;
