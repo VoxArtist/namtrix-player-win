@@ -1,6 +1,6 @@
 [submodule "plugin/NeuralAmpModelerCore"]
 	path = plugin/NeuralAmpModelerCore
-	url = https://github.com/phillipmself/NeuralAmpModelerCoreParametric.git
+	url = https://github.com/VoxArtist/NeuralAmpModelerCoreParametric.git
 	branch = main
 [submodule "plugin/AudioDSPTools"]
 	path = plugin/AudioDSPTools
