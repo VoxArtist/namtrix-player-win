@@ -206,6 +206,33 @@ bool namConfigIsParametric(const nlohmann::json& modelJson) {
          architecture == "ConcatLSTM";
 }
 
+// NAM model files, by ending (lowercase, no dot). ".pnam" is a parametric model
+// (knobs that move), ".nam" a fixed setting or a parametric model from before
+// the ending existed. Same JSON, so past the file's name nothing differs.
+bool isNamExtension(const juce::String& extension) {
+  return extension == "nam" || extension == "pnam";
+}
+
+const char* const kUnsupportedFile = "Only .nam, .pnam and .wav files are supported";
+
+// Other players use the .pnam ending for formats of their own.
+const char* const kForeignPnam = "This .pnam was made for another player";
+
+// Whether a .pnam is one of ours: one that says it is its own format is not,
+// nor is a knob architecture that doesn't describe its knobs the way the
+// parametric core reads them.
+bool isOwnPnam(const nlohmann::json& modelJson) {
+  if (!modelJson.is_object() || modelJson.contains("format"))
+    return false;
+  if (!namConfigIsParametric(modelJson))
+    return namConfigIsA2(modelJson);
+  const auto config = modelJson.find("config");
+  if (config == modelJson.end() || !config->is_object())
+    return false;
+  const auto params = config->find("params");
+  return params != config->end() && params->is_array() && !params->empty();
+}
+
 // Stash folder for drop-loaded local models (and their artwork, see
 // stashLocalArtwork). The block's toneJson persists
 // the stash path as its model_url, so a cache-lost reload (undo after
@@ -502,9 +529,10 @@ juce::var stashLocalBytes(const juce::String& filename, juce::MemoryOutputStream
   };
 
   const juce::String extension = filename.fromLastOccurrenceOf(".", false, false).toLowerCase();
-  const bool isNam = extension == "nam";
+  const bool isPnam = extension == "pnam";
+  const bool isNam = isNamExtension(extension);
   if (!isNam && extension != "wav")
-    return fail("Only .nam and .wav files are supported");
+    return fail(kUnsupportedFile);
 
   // Read while the file is open for validation anyway: its gear (see
   // localGearFromNamMetadata / localGearFromIr; "" when unknown) and its
@@ -516,6 +544,8 @@ juce::var stashLocalBytes(const juce::String& filename, juce::MemoryOutputStream
     try {
       const auto* bytes = static_cast<const char*>(decoded.getData());
       const nlohmann::json config = nlohmann::json::parse(bytes, bytes + decoded.getDataSize());
+      if (isPnam && !isOwnPnam(config))
+        return fail(kForeignPnam);
       if (!namConfigIsA2(config) && !namConfigIsParametric(config))
         return fail("Only A2 and parametric NAM files are supported");
       gear = localGearFromNamMetadata(config);
@@ -523,7 +553,8 @@ juce::var stashLocalBytes(const juce::String& filename, juce::MemoryOutputStream
         artwork = embeddedArtworkJpeg(config);
       contentHash = t3k::content_hash::nam(config);
     } catch (const std::exception&) {
-      return fail("Not a valid NAM file");
+      return fail(isPnam ? "This .pnam is damaged or was made for another player"
+                         : "Not a valid NAM file");
     }
   } else {
     juce::AudioFormatManager formatManager;
@@ -538,7 +569,9 @@ juce::var stashLocalBytes(const juce::String& filename, juce::MemoryOutputStream
   }
 
   const juce::uint64 hash = fnv1a64(decoded.getData(), decoded.getDataSize());
-  const juce::File stash = stashFile(hash, decoded.getDataSize(), extension);
+  // A .pnam is kept as .nam: saved projects, presets and finishLocalToneLoad
+  // tell a model from an IR by the stash copy's ending.
+  const juce::File stash = stashFile(hash, decoded.getDataSize(), isNam ? "nam" : "wav");
   if (!stash.existsAsFile()) {
     // The stash folder can exist without being writable (root-owned after a
     // sudo'd install script or a restored backup; github issue #76 saw every
@@ -884,7 +917,7 @@ juce::var TONE3000Processor::loadLocalTonePath(const juce::File& source,
                                                const std::string& targetInsertId) {
   if (source.isDirectory()) {
     // Folder rules: every
-    // .nam/.wav under the folder (subfolders included), the majority
+    // .nam/.pnam/.wav under the folder (subfolders included), the majority
     // extension decides NAM vs IR, everything else is ignored. Extension
     // matching is by lowercased name, not findChildFiles wildcards, which
     // are case-sensitive on Linux.
@@ -892,7 +925,7 @@ juce::var TONE3000Processor::loadLocalTonePath(const juce::File& source,
     juce::Array<juce::File> nams, wavs;
     for (const auto& file : source.findChildFiles(juce::File::findFiles, true)) {
       const juce::String extension = file.getFileExtension().toLowerCase();
-      if (extension == ".nam")
+      if (isNamExtension(extension.substring(1)))
         nams.add(file);
       else if (extension == ".wav")
         wavs.add(file);
@@ -900,7 +933,7 @@ juce::var TONE3000Processor::loadLocalTonePath(const juce::File& source,
     juce::Array<juce::File>& picked = nams.size() >= wavs.size() ? nams : wavs;
 
     if (picked.isEmpty())
-      return localToneError(title, "No .nam or .wav files in the folder");
+      return localToneError(title, "No .nam, .pnam or .wav files in the folder");
     if (picked.size() > kMaxFolderModels)
       return localToneError(title,
                             "Folder has too many files (max " + juce::String(kMaxFolderModels) +
@@ -945,8 +978,8 @@ juce::var TONE3000Processor::loadLocalTonePath(const juce::File& source,
 
   const juce::String title = source.getFileNameWithoutExtension();
   const juce::String extension = source.getFileExtension().toLowerCase();
-  if (extension != ".nam" && extension != ".wav")
-    return localToneError(title, "Only .nam and .wav files are supported");
+  if (!isNamExtension(extension.substring(1)) && extension != ".wav")
+    return localToneError(title, kUnsupportedFile);
   if (source.getSize() > kMaxLocalFileBytes)
     return localToneError(title, "File is too large");
 
@@ -992,8 +1025,8 @@ juce::var TONE3000Processor::loadLocalToneUrls(const juce::Array<juce::URL>& sou
 
   juce::Array<juce::var> models;
   juce::String firstError;
-  // No extension check here: stashLocalBytes rejects anything but .nam and
-  // .wav by name before it looks at the bytes, with the same message.
+  // No extension check here: stashLocalBytes rejects anything but .nam,
+  // .pnam and .wav by name before it looks at the bytes, with the same message.
   // Embedded artwork only: a security-scoped URL can't be listed for a
   // sidecar beside it (see stashLocalFileFromUrl).
   std::vector<uint8_t> artworkJpeg;
@@ -1105,7 +1138,7 @@ juce::var TONE3000Processor::embedLocalArtwork(const std::string& blockId,
     if (!static_cast<bool>(block->toneVar["local"]))
       return fail("Artwork can only be added to models loaded from disk");
     if (block->toneVar["format"].toString() != "nam")
-      return fail("Artwork can only be added to .nam models");
+      return fail("Artwork can only be added to .nam and .pnam models");
     modelId = block->activeModelId;
     if (const auto* models = block->toneVar["models"].getArray())
       for (const auto& model : *models)
@@ -1122,8 +1155,10 @@ juce::var TONE3000Processor::embedLocalArtwork(const std::string& blockId,
   // bytes, don't know where the file lives.
   if (sourcePath.isEmpty() || !juce::File::isAbsolutePath(sourcePath) ||
       !juce::File(sourcePath).existsAsFile())
-    return fail("Can't find " + modelName +
-                ".nam on disk. Load it from its file again, then drop the photo.");
+    return fail("Can't find " +
+                (juce::File::isAbsolutePath(sourcePath) ? juce::File(sourcePath).getFileName()
+                                                        : modelName) +
+                " on disk. Load it from its file again, then drop the photo.");
   const juce::File source(sourcePath);
   if (!source.hasWriteAccess())
     return fail(source.getFileName() + " is read-only");

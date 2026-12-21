@@ -188,14 +188,14 @@ std::map<Key, String> buildTable() {
 
   // Chain gallery
   t[Key::addTile] =
-      U("Add Tone: browse TONE3000 for this slot, or drop a .nam or IR .wav file (or a folder of them). Right-click: paste / load file · drag: move.");
+      U("Add Tone: browse TONE3000 for this slot, or drop a .nam, .pnam or IR .wav file (or a folder of them). Right-click: paste / load file · drag: move.");
   t[Key::closeToneBrowser] = U("Close: back to the chain.");
   t[Key::copyBlock] = U("Copy: copy this block (tone, model and all settings).");
   t[Key::pasteBlock] = U("Paste: add a copy of the copied block in this slot.");
   t[Key::loadFileTile] =
-      U("Load File: pick a local .nam or IR .wav file to load here. No account needed.");
+      U("Load File: pick a local .nam, .pnam or IR .wav file to load here. No account needed.");
   t[Key::loadFolderTile] =
-      U("Load Folder: pick a folder of .nam or .wav files; loads as one multi-model block.");
+      U("Load Folder: pick a folder of .nam, .pnam or .wav files; loads as one multi-model block.");
   t[Key::blockPower] = U("Power: bypass this block.");
   t[Key::retryLoad] = U("Retry: re-download this model.");
   t[Key::swapTone] = U("Swap: replace this tone, keeping its slot.");

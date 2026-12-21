@@ -314,7 +314,7 @@ TEST(LocalLoadTest, RejectsBadFilesAndSkipsThemInFolders) {
 
   res = proc.loadLocalTone("notes",
                            filesOf({fileEntry("notes.txt", juce::Base64::toBase64("hi", 2))}));
-  EXPECT_EQ(res["error"].toString(), juce::String("Only .nam and .wav files are supported"));
+  EXPECT_EQ(res["error"].toString(), juce::String("Only .nam, .pnam and .wav files are supported"));
 
   // A rejected drop must not leave a block behind.
   EXPECT_TRUE(firstToneBlock(proc).isVoid());
@@ -511,11 +511,11 @@ TEST(LocalLoadTest, PathRejectsBadInputs) {
   ASSERT_TRUE(dir.getChildFile("notes.txt").replaceWithText("hi"));
 
   res = proc.loadLocalTonePath(dir.getChildFile("notes.txt"));
-  EXPECT_EQ(res["error"].toString(), juce::String("Only .nam and .wav files are supported"));
+  EXPECT_EQ(res["error"].toString(), juce::String("Only .nam, .pnam and .wav files are supported"));
 
   // A folder whose only contents are unsupported types has nothing to load.
   res = proc.loadLocalTonePath(dir);
-  EXPECT_EQ(res["error"].toString(), juce::String("No .nam or .wav files in the folder"));
+  EXPECT_EQ(res["error"].toString(), juce::String("No .nam, .pnam or .wav files in the folder"));
 
   // Rejected loads must not leave a block behind.
   EXPECT_TRUE(firstToneBlock(proc).isVoid());
@@ -641,7 +641,7 @@ TEST(LocalLoadTest, UrlsSingleFileTitlesFromNameAndRejectBadInputs) {
   ASSERT_TRUE(dir.createDirectory().wasOk());
   ASSERT_TRUE(dir.getChildFile("notes.txt").replaceWithText("hi"));
   res = rejecting.loadLocalToneUrls({juce::URL(dir.getChildFile("notes.txt"))});
-  EXPECT_EQ(res["error"].toString(), juce::String("Only .nam and .wav files are supported"));
+  EXPECT_EQ(res["error"].toString(), juce::String("Only .nam, .pnam and .wav files are supported"));
 
   // The folder cap (300 files) applies to a multi-select too. Nothing is read
   // before the cap fires, so the URLs need not exist.
@@ -1374,7 +1374,145 @@ TEST(LocalArtworkTest, DroppedPhotoRefusalsLeaveTheFileAlone) {
     const juce::var res = other.loadLocalTonePath(testFile("cab-ir-test.wav"), {});
     ASSERT_TRUE(waitForChainLoaded(other));
     EXPECT_EQ(errorOf(other.embedLocalArtwork(res["blockId"].toString().toStdString(), photo)),
-              juce::String("Artwork can only be added to .nam models"));
+              juce::String("Artwork can only be added to .nam and .pnam models"));
   }
+  dir.deleteRecursively();
+}
+
+// ".pnam": the same JSON as a parametric .nam under its own ending.
+
+namespace {
+
+constexpr const char* kParametricModel = "parametric-concat-test.nam";
+
+int knobCount(TONE3000Processor& proc) {
+  const juce::var specs = firstToneBlock(proc)["namParamSpecs"];
+  return specs.isArray() ? specs.size() : 0;
+}
+
+juce::String errorOf(const juce::var& result) { return result["error"].toString(); }
+
+double firstKnob(TONE3000Processor& proc) {
+  const juce::var values = firstToneBlock(proc)["params"]["namParamValues"];
+  return values.isArray() && values.size() > 0 ? static_cast<double>(values[0]) : -1.0;
+}
+
+}  // namespace
+
+TEST(PnamTest, LoadsFromDiskInEitherCaseAndAsBytes) {
+  const auto dir = freshDir("pnam-single");
+  for (const char* name : {"savage.pnam", "LOUD.PNAM", "old_parametric.nam"}) {
+    SCOPED_TRACE(name);
+    const juce::File file = dir.getChildFile(name);
+    ASSERT_TRUE(testFile(kParametricModel).copyFileTo(file));
+    TONE3000Processor proc;
+    loadFromDisk(proc, file);
+    const juce::var block = firstToneBlock(proc);
+    EXPECT_TRUE(static_cast<bool>(block["loaded"]));
+    EXPECT_EQ(block["tone"]["format"].toString(), juce::String("nam"));
+    EXPECT_EQ(block["tone"]["title"].toString(), file.getFileNameWithoutExtension());
+    EXPECT_EQ(knobCount(proc), 2);
+
+    // The multi-select route (iOS).
+    TONE3000Processor urls;
+    const juce::var res = urls.loadLocalToneUrls({juce::URL(file)});
+    EXPECT_TRUE(res["error"].isVoid()) << res["error"].toString().toStdString();
+    ASSERT_TRUE(waitForChainLoaded(urls));
+    EXPECT_EQ(knobCount(urls), 2);
+  }
+  dir.deleteRecursively();
+}
+
+TEST(PnamTest, CountsAsAModelInAFolder) {
+  const auto dir = freshDir("pnam-folder");
+  // One of each model ending against two IRs: a .pnam left out would lose
+  // the folder to the IRs.
+  ASSERT_TRUE(testFile("a2-amp-test.nam").copyFileTo(dir.getChildFile("a fixed.nam")));
+  ASSERT_TRUE(testFile(kParametricModel).copyFileTo(dir.getChildFile("b knobs.PNAM")));
+  ASSERT_TRUE(testFile("cab-ir-test.wav").copyFileTo(dir.getChildFile("c.wav")));
+  ASSERT_TRUE(testFile("cab-ir-test-2.wav").copyFileTo(dir.getChildFile("d.wav")));
+
+  TONE3000Processor proc;
+  loadFromDisk(proc, dir);
+  const juce::var tone = firstToneBlock(proc)["tone"];
+  EXPECT_EQ(tone["format"].toString(), juce::String("nam"));
+  ASSERT_EQ(tone["models"].size(), 2);
+  EXPECT_EQ(tone["models"][0]["name"].toString(), juce::String("a fixed"));
+  EXPECT_EQ(tone["models"][1]["name"].toString(), juce::String("b knobs"));
+  dir.deleteRecursively();
+}
+
+TEST(PnamTest, ReopensFromASavedProjectWithTheFileGone) {
+  const auto dir = freshDir("pnam-project");
+  const juce::File file = dir.getChildFile("savage.pnam");
+  ASSERT_TRUE(testFile(kParametricModel).copyFileTo(file));
+
+  juce::MemoryBlock saved;
+  {
+    TONE3000Processor proc;
+    const std::string blockId = loadFromDisk(proc, file);
+    ASSERT_TRUE(proc.setBlockNamParam(blockId, 0, 7.5));
+    proc.getStateInformation(saved);
+  }
+  dir.deleteRecursively();
+
+  TONE3000Processor restored;
+  restored.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+  ASSERT_TRUE(waitForChainLoaded(restored));
+  EXPECT_TRUE(static_cast<bool>(firstToneBlock(restored)["loaded"]));
+  EXPECT_EQ(knobCount(restored), 2);
+  EXPECT_NEAR(firstKnob(restored), 7.5, 1e-4);
+}
+
+TEST(PnamTest, TakesArtworkBesideItAndPhotosDroppedOnIt) {
+  const auto dir = freshDir("pnam-art");
+  const juce::File file = dir.getChildFile("savage.pnam");
+  ASSERT_TRUE(testFile(kParametricModel).copyFileTo(file));
+  writeBytes(dir.getChildFile("savage.jpg"), encodedSquare(juce::Colour(0xff30a050), false));
+  const juce::File photo = writePhoto(dir.getChildFile("photo.png"), juce::Colours::red);
+
+  TONE3000Processor proc;
+  const std::string blockId = loadFromDisk(proc, file);
+  EXPECT_TRUE(sameColour(centreOf(artworkOf(proc)), juce::Colour(0xff30a050)));
+
+  const juce::var res = proc.embedLocalArtwork(blockId, photo);
+  ASSERT_TRUE(res["error"].isVoid()) << res["error"].toString().toStdString();
+  EXPECT_EQ(res["savedTo"].toString(), juce::String("savage.pnam"));
+  EXPECT_TRUE(isMostly(embeddedImageOf(file).getPixelAt(256, 256), juce::Colours::red));
+  EXPECT_FALSE(dir.getChildFile("savage.nam").exists());
+
+  // The edited file still loads, knobs and all.
+  TONE3000Processor again;
+  loadFromDisk(again, file);
+  EXPECT_EQ(knobCount(again), 2);
+  EXPECT_TRUE(isMostly(centreOf(artworkOf(again)), juce::Colours::red));
+
+  ASSERT_TRUE(file.deleteFile());
+  EXPECT_TRUE(errorOf(proc.embedLocalArtwork(blockId, photo)).startsWith("Can't find savage.pnam on disk"));
+  dir.deleteRecursively();
+}
+
+TEST(PnamTest, OtherPlayersFilesAreRefusedByName) {
+  const auto dir = freshDir("pnam-foreign");
+  const juce::File file = dir.getChildFile("theirs.pnam");
+  const auto errorFor = [&](const std::string& text) {
+    writeBytes(file, text);
+    TONE3000Processor proc;
+    const juce::String error = errorOf(proc.loadLocalTonePath(file, {}));
+    EXPECT_TRUE(firstToneBlock(proc).isVoid());
+    return error;
+  };
+  const juce::String foreign("This .pnam was made for another player");
+  EXPECT_EQ(errorFor(R"({"version":"0.5.4","architecture":"HyperA2","config":{},"weights":[]})"), foreign);
+  EXPECT_EQ(errorFor(R"({"version":"0.5.4","architecture":"FiLMA2","config":{},"weights":[]})"), foreign);
+  EXPECT_EQ(errorFor(R"({"format":"pnam","version":1,"model":{}})"), foreign);
+  EXPECT_EQ(errorFor(R"({"architecture":"HyperWaveNet","config":{"knobs":3},"weights":[]})"), foreign);
+  EXPECT_EQ(errorFor(R"([1, 2])"), foreign);
+  EXPECT_EQ(errorFor("PK not json"),
+            juce::String("This .pnam is damaged or was made for another player"));
+  // The same content as a .nam keeps the message it always had.
+  writeBytes(dir.getChildFile("x.nam"), std::string("PK not json"));
+  TONE3000Processor proc;
+  EXPECT_EQ(errorOf(proc.loadLocalTonePath(dir.getChildFile("x.nam"), {})), juce::String("Not a valid NAM file"));
   dir.deleteRecursively();
 }

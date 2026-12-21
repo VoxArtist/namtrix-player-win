@@ -37,14 +37,14 @@ void LocalFiles::pick(const std::string& targetBlockId, Kind kind, juce::Compone
   // screen.
   juce::Component* parent = juce::SystemStats::isRunningInAppExtensionSandbox() ? from.getTopLevelComponent() : nullptr;
   chooser_ = std::make_unique<juce::FileChooser>(folder ? "Load Files" : "Load File", juce::File{},
-                                                 juce::String("*.nam;*.wav"), true, false, parent);
+                                                 juce::String("*.nam;*.pnam;*.wav"), true, false, parent);
   const int flags = juce::FileBrowserComponent::openMode |
                     juce::FileBrowserComponent::canSelectFiles |
                     (folder ? juce::FileBrowserComponent::canSelectMultipleItems : 0);
 #else
   juce::ignoreUnused(from);
   chooser_ = std::make_unique<juce::FileChooser>(folder ? "Load Folder" : "Load File", juce::File{},
-                                                 folder ? juce::String("*") : juce::String("*.nam;*.wav"));
+                                                 folder ? juce::String("*") : juce::String("*.nam;*.pnam;*.wav"));
   const int flags = juce::FileBrowserComponent::openMode |
                     (folder ? juce::FileBrowserComponent::canSelectDirectories
                             : juce::FileBrowserComponent::canSelectFiles);
