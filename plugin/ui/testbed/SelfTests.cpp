@@ -66,6 +66,7 @@
 #include "views/modals/UpdateNotice.h"
 #include "views/modals/ConnectionModal.h"
 #include "widgets/GuardNotice.h"
+#include "widgets/NamParamKnobs.h"
 #include "widgets/AccessibleGroup.h"
 #include "widgets/RichTextView.h"
 #include "widgets/ChromeIconButton.h"
@@ -6702,6 +6703,90 @@ struct GuardNoticeTests : juce::UnitTest {
   }
 };
 GuardNoticeTests guardNoticeTests;
+
+// What a parametric model's knobs read, against what the model is sent.
+struct FullKnobDialTests : juce::UnitTest {
+  FullKnobDialTests() : juce::UnitTest("Full knob dials", "ui") {}
+
+  void runTest() override {
+    const auto spec = [](float min, float max) {
+      NamParamSpec s;
+      s.name = "GAIN";
+      s.min = min;
+      s.max = max;
+      s.defaultValue = min + (max - min) / 2;
+      s.type = "continuous";
+      return s;
+    };
+    const auto expectDial = [&](float min, float max, float lo, float hi) {
+      const auto r = NamParamKnobs::dialRange(spec(min, max), true);
+      expectEquals(r.getStart(), lo);
+      expectEquals(r.getEnd(), hi);
+      const auto own = NamParamKnobs::dialRange(spec(min, max), false);
+      expectEquals(own.getStart(), min);
+      expectEquals(own.getEnd(), max);
+    };
+
+    beginTest("part of an amp dial reads as the whole; other scales are left alone");
+    expectDial(1.0f, 8.5f, 1, 10);
+    expectDial(1.5f, 8.5f, 1, 10);
+    expectDial(1.0f, 10.0f, 1, 10);
+    expectDial(0.0f, 10.0f, 0, 10);
+    expectDial(0.0f, 8.5f, 0, 10);
+    expectDial(0.0f, 1.0f, 0, 1);
+    expectDial(1.0f, 5.0f, 1, 5);
+    expectDial(-12.0f, 12.0f, -12, 12);
+    expectDial(20.0f, 20000.0f, 20, 20000);
+
+    const auto scenario = juce::JSON::parse(R"({"chain": {"revision": 1, "chain": [
+      {"blockId": "blk-1", "kind": "tone", "params": {"namParamValues": [5, 1]}}]}})");
+    MockBackend backend(scenario);
+    UiClock clock;
+    ChainStore chain(backend, clock);
+    UiPrefs prefs;
+    NamParamKnobs row(chain, prefs, "blk-1");
+    auto mode = spec(0, 2);
+    mode.type = "switch";
+    mode.enumNames = {"clean", "crunch", "lead"};
+    row.setModel({spec(1.0f, 8.5f), mode}, {5.0f, 1.0f});
+    row.setSize(300, row.preferredHeight(300));
+    const auto knob = [&row](int i) { return dynamic_cast<Knob*>(row.getChildComponent(i)); };
+    const auto reads = [&knob](int i) {
+      return knob(i)->createAccessibilityHandler()->getValueInterface()->getCurrentValueAsString();
+    };
+    const auto sent = [&backend] {
+      return static_cast<double>(backend.getChainState(-1)["chain"][0]["params"]["namParamValues"][0]);
+    };
+    const auto turn = [&knob](float to) {
+      knob(0)->setValue(to);
+      knob(0)->onChange(to);
+    };
+
+    beginTest("on by default: a full turn reads 1-10 while the model gets its own 1-8.5");
+    expect(knob(0) != nullptr && knob(1) != nullptr);
+    expectEquals(reads(0), juce::String("5.8"));
+    turn(1.0f);
+    expectEquals(reads(0), juce::String("10.0"));
+    expectWithinAbsoluteError(sent(), 8.5, 1e-6);
+    turn(0.0f);
+    expectEquals(reads(0), juce::String("1.0"));
+    expectWithinAbsoluteError(sent(), 1.0, 1e-6);
+    expectEquals(reads(1), juce::String("crunch"));
+
+    beginTest("switching it changes the numbers at once and moves nothing");
+    turn(1.0f);
+    auto* const before = knob(0);
+    prefs.setBool(UiPrefs::kFullKnobDials, false);
+    expect(knob(0) == before);
+    expectEquals(reads(0), juce::String("8.5"));
+    expectEquals(knob(0)->value(), 1.0f);
+    expectWithinAbsoluteError(sent(), 8.5, 1e-6);
+    expectEquals(reads(1), juce::String("crunch"));
+    prefs.setBool(UiPrefs::kFullKnobDials, true);
+    expectEquals(reads(0), juce::String("10.0"));
+  }
+};
+FullKnobDialTests fullKnobDialTests;
 
 // Last, so the speech checks see every status message the suites above spoke.
 AccessibilitySettingsTests accessibilitySettingsTests;

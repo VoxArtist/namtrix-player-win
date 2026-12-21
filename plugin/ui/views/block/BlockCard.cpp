@@ -269,7 +269,7 @@ void BlockCard::buildBody() {
   meta_.info().onOpenUrl = [](const juce::String& url) { juce::URL(url).launchInDefaultBrowser(); };
   body_.addAndMakeVisible(meta_);
 
-  namKnobs_ = std::make_unique<NamParamKnobs>(services_.chain, block_.blockId);
+  namKnobs_ = std::make_unique<NamParamKnobs>(services_.chain, services_.prefs, block_.blockId);
   body_.addAndMakeVisible(*namKnobs_);
 
   select_.onChange = [this](const juce::String& id) { switchModel(id); };

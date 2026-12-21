@@ -92,6 +92,9 @@ PluginSettingsPage::PluginSettingsPage(Services& services)
       showPitch_("Show Pitch Shift",
                  "Transpose your instrument up or down without retuning or use a MIDI expression pedal for "
                  "whammy-style effects."),
+      fullDials_("Show Knobs as 1-10",
+                 "A parametric amp's knobs read 1-10 over a full turn, even if the model stops short of the real "
+                 "amp's 10. Turn off to see the real amp's numbers. Doesn't change the sound."),
       namSize_("NAM A2 Size",
                "Default size for new NAM blocks. Existing blocks keep their own, so presets load as saved."),
       lite_("A2-Lite", "Sounds great and uses less CPU"),
@@ -166,6 +169,8 @@ PluginSettingsPage::PluginSettingsPage(Services& services)
   showPitch_.onChange = [this](bool on) { services_.prefs.setBool(UiPrefs::kShowPitchControl, on); };
   add(display_, showGate_);
   add(display_, showPitch_);
+  fullDials_.onChange = [this](bool on) { services_.prefs.setBool(UiPrefs::kFullKnobDials, on); };
+  add(display_, fullDials_);
 
   // NAM A2 Size.
   namSize_.setInlineLabel();
@@ -284,6 +289,7 @@ PluginSettingsPage::~PluginSettingsPage() {
 
 void PluginSettingsPage::prefChanged(const juce::String& key) {
   if (key == UiPrefs::kShowHints || key == UiPrefs::kShowGateControl || key == UiPrefs::kShowPitchControl ||
+      key == UiPrefs::kFullKnobDials ||
       key == UiPrefs::kShowBlockSizeControl || key == UiPrefs::kShowBlockNormalizeControl)
     syncPrefs();
 }
@@ -292,6 +298,7 @@ void PluginSettingsPage::syncPrefs() {
   infoBar_.setValue(services_.hints.enabled());
   showGate_.setValue(services_.prefs.getBool(UiPrefs::kShowGateControl, true));
   showPitch_.setValue(services_.prefs.getBool(UiPrefs::kShowPitchControl, false));
+  fullDials_.setValue(services_.prefs.getBool(UiPrefs::kFullKnobDials, true));
   const bool size = services_.prefs.getBool(UiPrefs::kShowBlockSizeControl, false);
   blockSize_.setValue(size);
   blockSize_.setExpanded(size);

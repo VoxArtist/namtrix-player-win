@@ -61,6 +61,9 @@ public:
   // Faceplate effect groups (view only; a powered effect shows regardless).
   static constexpr const char* kShowGateControl = "t3k.showGateControl";
   static constexpr const char* kShowPitchControl = "t3k.showPitchControl";
+  // Parametric models' knobs read a full 1-10 (see NamParamKnobs); on unless
+  // switched off.
+  static constexpr const char* kFullKnobDials = "t3k.fullKnobDials";
   static constexpr const char* kShowPresetPcNumbers = "t3k.showPresetPcNumbers";
   static constexpr const char* kTunerMuted = "t3k.tunerMuted";
   static constexpr const char* kTokens = "t3k_tokens";

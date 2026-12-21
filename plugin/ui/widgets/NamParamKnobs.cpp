@@ -116,8 +116,37 @@ bool sameControls(const std::vector<NamParamSpec>& a, const std::vector<NamParam
 
 }  // namespace
 
-NamParamKnobs::NamParamKnobs(ChainStore& chain, std::string blockId)
-    : chain_(chain), blockId_(std::move(blockId)) {}
+NamParamKnobs::NamParamKnobs(ChainStore& chain, UiPrefs& prefs, std::string blockId)
+    : chain_(chain), prefs_(prefs), blockId_(std::move(blockId)) {
+  prefs_.addListener(this);
+}
+
+NamParamKnobs::~NamParamKnobs() { prefs_.removeListener(this); }
+
+juce::Range<float> NamParamKnobs::dialRange(const NamParamSpec& spec, bool fullDial) {
+  constexpr float kDialTop = 10.0f;
+  // More than half the dial: a 0-5 or 1-5 knob is a scale of its own.
+  constexpr float kLeastSpan = 5.0f;
+  const bool ampDial = spec.min >= 0.0f && spec.max <= kDialTop && spec.max - spec.min > kLeastSpan;
+  if (!fullDial || !ampDial)
+    return {spec.min, spec.max};
+  return {spec.min == 0.0f ? 0.0f : 1.0f, kDialTop};
+}
+
+KnobScale NamParamKnobs::dialScale(const NamParamSpec& spec) const {
+  const auto range = dialRange(spec, prefs_.getBool(UiPrefs::kFullKnobDials, true));
+  return scales::linear(range.getStart(), range.getEnd(), {}, decimalsFor(range.getStart(), range.getEnd()));
+}
+
+// The knobs keep a pointer to their scale, so it is replaced in place: no
+// rebuild, and a drag in progress carries on.
+void NamParamKnobs::prefChanged(const juce::String& key) {
+  if (key != UiPrefs::kFullKnobDials)
+    return;
+  for (auto& entry : entries_)
+    if (!entry->spec.isSwitch())
+      *entry->scale = dialScale(entry->spec);
+}
 
 void NamParamKnobs::setModel(const std::vector<NamParamSpec>& specs,
                              const std::vector<float>& values) {
@@ -193,8 +222,7 @@ void NamParamKnobs::build(int cellWidth) {
       options.scale = scale.get();
       entry->scale = std::move(scale);
     } else {
-      entry->scale = std::make_unique<KnobScale>(
-          scales::linear(spec.min, spec.max, {}, decimalsFor(spec.min, spec.max)));
+      entry->scale = std::make_unique<KnobScale>(dialScale(spec));
       options.scale = entry->scale.get();
     }
 
