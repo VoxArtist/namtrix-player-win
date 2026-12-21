@@ -121,7 +121,7 @@ BlockCard::BlockCard(Services& services, const ChainItem& block, bool namDownstr
       namDownstream_(namDownstream),
       calibrateInput_(services.backend, "calibrateInput"),
       spreadEnabled_(services.backend, "spreadEnabled"),
-      guardNotice_(services.meters, block.blockId),
+      guardNotice_(services.meters, block.blockId, GuardNotice::Form::sentence),
       inMeter_(services.meters, MeterStore::blockInId(block.blockId), kRailMeterLength, /*vertical=*/true),
       outMeter_(services.meters, MeterStore::blockOutId(block.blockId), kRailMeterLength, /*vertical=*/true),
       outMeterR_(services.meters, MeterStore::blockOutId(block.blockId, MeterStore::Channel::right), kRailMeterLength,
@@ -663,11 +663,8 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
   eqPill_.repaint();
 
   // The guard's notice takes the free middle of the header.
-  const int room = eqPill_.getX() - kHeaderGap / 2 - x;
-  const int noticeW = room >= GuardNotice::fullWidth() ? GuardNotice::fullWidth()
-                                                       : juce::jlimit(0, GuardNotice::shortWidth(), room);
-  guardNotice_.setSize(noticeW, GuardNotice::kHeight);
-  centreAt(guardNotice_, x);
+  const int room = std::max(0, eqPill_.getX() - kHeaderGap / 2 - x);
+  guardNotice_.setArea({x, cy - GuardNotice::kHeight / 2, room, GuardNotice::kHeight});
 }
 
 void BlockCard::layoutToneBody(juce::Rectangle<int> body) {

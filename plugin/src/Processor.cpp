@@ -1371,8 +1371,12 @@ void TONE3000Processor::processLane(ChainSide side, juce::AudioBuffer<float>& bu
         if (parametric) {
           const bool twoVoices = rtNamVoices == NamEngine::Voices::Two &&
                                  block->namEngine->getVoiceCount() > 1 && numChannels > 1;
-          block->inputCap.process(buffer.getArrayOfWritePointers(), twoVoices ? 2 : 1, numSamples,
-                                  cacheParametricInputCap);
+          const float over = block->inputCap.process(buffer.getArrayOfWritePointers(),
+                                                     twoVoices ? 2 : 1, numSamples,
+                                                     cacheParametricInputCap);
+          float seen = block->inputOver.load(std::memory_order_relaxed);
+          while (over > seen && !block->inputOver.compare_exchange_weak(seen, over)) {
+          }
         }
         block->namEngine->process(buffer, rtPhasePool, rtNamVoices);
         if (parametric)

@@ -1596,6 +1596,12 @@ juce::var TONE3000Processor::getMeterLevels() const {
         levels->setProperty("outLR", channelPair(outL, outR));
         if (block->guardMuting.load())
           levels->setProperty("muted", true);
+        // Input over the cap's ceiling since the last poll, in dB, and
+        // whether the cap was there to turn it down.
+        if (const float over = block->inputOver.exchange(1.0f); over > 1.0f) {
+          levels->setProperty("inputOver", juce::Decibels::gainToDecibels(over));
+          levels->setProperty("inputCapped", paramRefs.parametricInputCap->load() > 0.5f);
+        }
         blocks->setProperty(juce::String(block->id), juce::var(levels.get()));
       }
     }

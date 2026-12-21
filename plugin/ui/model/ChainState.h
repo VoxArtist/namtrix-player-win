@@ -288,6 +288,8 @@ struct MeterLevels {
     float in = -60, out = -60;
     float outLR[2] = {-60, -60};  // `out` per channel
     bool muted = false;           // the output guard is holding it silent
+    float inputOver = 0;          // dB the input passed the input cap's ceiling
+    bool inputCapped = true;      // the cap turned that down (else it is off)
   };
   std::vector<Block> blocks;
   float cpu = 0;

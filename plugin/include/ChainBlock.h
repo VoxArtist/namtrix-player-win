@@ -256,10 +256,13 @@ struct ChainBlock {
 
   // Safety stages around a parametric model (see ParametricGuard.h). Inert
   // for snapshot captures. `guardMuting` is the audio thread telling the UI
-  // that the output guard is holding this block silent.
+  // that the output guard is holding this block silent, `inputOver` how far
+  // the input passed the cap's ceiling (a gain, 1 = it didn't): the largest
+  // since getMeterLevels last took it, so a short peak isn't missed.
   ParametricInputCap inputCap;
   ParametricOutputGuard outputGuard;
   std::atomic<bool> guardMuting{false};
+  std::atomic<float> inputOver{1.0f};
 
   // IR-specific processing.
   // convolverMono: IR channel 0 loaded with Stereo::no; applies the same (left) kernel to

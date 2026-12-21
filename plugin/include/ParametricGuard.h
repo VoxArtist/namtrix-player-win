@@ -43,7 +43,10 @@ public:
   // flattened, and a held note is turned down whole. Switched off, the level
   // glides back up and stays there. Each channel has its own gain: with two
   // voices they are two separate signals.
-  void process(float* const* channels, int numChannels, int numSamples, bool enabled) {
+  // Returns how far the input passed the ceiling, as a gain (1 = it didn't):
+  // the most the cap took off, or, switched off, what it would have.
+  float process(float* const* channels, int numChannels, int numSamples, bool enabled) {
+    float over = 1.0f;
     for (int ch = 0; ch < std::min(numChannels, static_cast<int>(states.size())); ++ch) {
       float* const x = channels[ch];
       State s = states[static_cast<size_t>(ch)];
@@ -54,16 +57,18 @@ public:
         } else if (s.cut > 0.0f) {
           s.cut = s.cut > kUncut ? s.cut * decay : 0.0f;
         }
+        const float level = std::abs(x[i]);
         if (enabled) {
-          const float level = std::abs(x[i]);
           const float out = level * (1.0f - s.cut);
           if (out > kCeiling) s.cut = 1.0f - kCeiling / level;
           if (s.cut > 0.0f && out > kNearCeiling) s.holdLeft = hold;
         }
+        if (level > kCeiling) over = std::max(over, enabled ? 1.0f / (1.0f - s.cut) : level);
         x[i] *= 1.0f - s.cut;
       }
       states[static_cast<size_t>(ch)] = s;
     }
+    return over;
   }
 
 private:

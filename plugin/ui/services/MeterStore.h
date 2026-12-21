@@ -37,8 +37,9 @@ public:
   static juce::String mainId(bool input, Channel channel = Channel::both);
   static juce::String blockInId(const std::string& blockId);
   static juce::String blockOutId(const std::string& blockId, Channel channel = Channel::both);
-  // Not a level: meterChanged for it says muted(blockId) flipped.
-  static juce::String blockMutedId(const std::string& blockId);
+  // Not a level: meterChanged for it says muted(blockId) flipped, or that
+  // inputOver(blockId) has a new reading (sent on every poll that has one).
+  static juce::String blockNoticeId(const std::string& blockId);
 
   MeterStore(Backend& backend, UiClock& clock);
   ~MeterStore() override;
@@ -49,6 +50,13 @@ public:
   void clearClip(const juce::String& id);
   // The output guard is holding this block silent right now.
   bool muted(const std::string& blockId) const { return muted_.count(blockId) > 0; }
+  // A parametric block's input against the input cap's ceiling, at the last
+  // poll: dB over it (0 = not over), and whether the cap turned that down.
+  struct InputOver {
+    float db = 0;
+    bool capped = true;
+  };
+  InputOver inputOver(const std::string& blockId) const;
   // Audio-callback load as a percent (one decimal), EMA smoothed, ~2.5 Hz.
   float cpuPercent() const { return cpuPercent_; }
   // Spread output correlation, -1..1 (1 when idle), 0.05 steps.
@@ -69,6 +77,8 @@ private:
   std::map<juce::String, float> levels_;
   std::set<juce::String> clips_;
   std::set<std::string> muted_;
+  std::map<std::string, InputOver> inputOver_;
+  juce::int64 lastTickMs_ = 0;
   float cpuPercent_ = 0, cpuEma_ = 0;
   bool cpuSeeded_ = false;
   juce::int64 lastCpuPublishMs_ = 0;

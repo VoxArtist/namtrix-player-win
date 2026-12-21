@@ -95,6 +95,19 @@ TEST(ParametricInputCapTest, OffPassesLoudInputButStillDropsNaN) {
   EXPECT_EQ(out[300], in[300]);
 }
 
+TEST(ParametricInputCapTest, ReportsHowFarTheInputWentOver) {
+  const auto overDb = [](float amplitude, bool enabled) {
+    auto cap = prepared<ParametricInputCap>();
+    auto x = makeSine(4800, 1000.0, amplitude);
+    float* channels[] = {x.data()};
+    return 20.0f * std::log10(cap.process(channels, 1, 4800, enabled));
+  };
+  EXPECT_EQ(overDb(0.99f, true), 0.0f);
+  EXPECT_EQ(overDb(0.99f, false), 0.0f);
+  EXPECT_NEAR(overDb(4.0f, true), 12.04f, 0.05f);
+  EXPECT_NEAR(overDb(4.0f, false), 12.04f, 0.05f);
+}
+
 TEST(ParametricOutputGuardTest, LeavesNormalOutputBitIdentical) {
   auto guard = prepared<ParametricOutputGuard>();
   const auto in = makeNoise(48000, 7, 1.4f);  // just under +3 dBFS
@@ -251,6 +264,37 @@ TEST_F(ParametricGuardChainTest, ParametricBlockIsUnchangedAtNormalLevel) {
 TEST_F(ParametricGuardChainTest, CapReachesTheModel) {
   const auto loud = makeNoise(kBlock * 60, 22, 6.0f);
   EXPECT_NE(outputWith(kParametric, true, loud), outputWith(kParametric, false, loud));
+}
+
+// What the block's warning is drawn from.
+TEST_F(ParametricGuardChainTest, InputOverTheCeilingIsReportedOnce) {
+  const auto levels = [this] { return proc->getMeterLevels()["blocks"]["amp"]; };
+  load(kParametric);
+  set(true, true);
+  play(std::vector<float>(kBlock * 60, 0.0f));  // past the load's fade-in
+  levels();
+
+  play(makeSine(kBlock * 60, 1000.0, 0.5f));
+  EXPECT_FALSE(levels().hasProperty("inputOver"));
+
+  play(makeSine(kBlock * 60, 1000.0, 2.0f));
+  const juce::var hot = levels();
+  EXPECT_NEAR(static_cast<double>(hot["inputOver"]), 6.02, 0.3);
+  EXPECT_TRUE(static_cast<bool>(hot["inputCapped"]));
+  EXPECT_FALSE(levels().hasProperty("inputOver"));  // taken by the last poll
+
+  set(false, true);
+  play(makeSine(kBlock * 60, 1000.0, 2.0f));
+  const juce::var uncapped = levels();
+  EXPECT_NEAR(static_cast<double>(uncapped["inputOver"]), 6.02, 0.3);
+  EXPECT_FALSE(static_cast<bool>(uncapped["inputCapped"]));
+}
+
+TEST_F(ParametricGuardChainTest, SnapshotCapturesNeverWarn) {
+  load("a2-amp-test.nam");
+  set(true, true);
+  play(makeSine(kBlock * 60, 1000.0, 4.0f));
+  EXPECT_FALSE(proc->getMeterLevels()["blocks"]["amp"].hasProperty("inputOver"));
 }
 
 TEST_F(ParametricGuardChainTest, BurstingModelIsMutedAndReported) {

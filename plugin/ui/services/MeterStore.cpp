@@ -42,8 +42,8 @@ juce::String MeterStore::blockOutId(const std::string& blockId, Channel channel)
   return withChannel("block:" + juce::String(blockId) + ":out", channel);
 }
 
-juce::String MeterStore::blockMutedId(const std::string& blockId) {
-  return "block:" + juce::String(blockId) + ":muted";
+juce::String MeterStore::blockNoticeId(const std::string& blockId) {
+  return "block:" + juce::String(blockId) + ":notice";
 }
 
 MeterStore::MeterStore(Backend& backend, UiClock& clock) : backend_(backend), clock_(clock) {}
@@ -52,6 +52,11 @@ MeterStore::~MeterStore() { clock_.removeListener(this); }
 float MeterStore::level(const juce::String& id) const {
   auto it = levels_.find(id);
   return it == levels_.end() ? kFloorDb : it->second;
+}
+
+MeterStore::InputOver MeterStore::inputOver(const std::string& blockId) const {
+  const auto it = inputOver_.find(blockId);
+  return it == inputOver_.end() ? InputOver{} : it->second;
 }
 
 void MeterStore::clearClip(const juce::String& id) {
@@ -75,7 +80,17 @@ void MeterStore::removeListener(Listener* l) {
 
 void MeterStore::tick() {
   const auto res = backend_.getMeterLevels();
-  if (res.isObject()) apply(MeterLevels::parse(res));
+  // Input peaks collect between polls, so after a pause (the editor was
+  // closed or hidden) the first one can be about minutes ago: drop it.
+  constexpr juce::int64 kPausedMs = 1000;
+  const auto now = juce::Time::currentTimeMillis();
+  const bool paused = now - lastTickMs_ > kPausedMs;
+  lastTickMs_ = now;
+  if (!res.isObject()) return;
+  auto levels = MeterLevels::parse(res);
+  if (paused)
+    for (auto& b : levels.blocks) b.inputOver = 0;
+  apply(levels);
 }
 
 void MeterStore::apply(const MeterLevels& m) {
@@ -91,8 +106,13 @@ void MeterStore::apply(const MeterLevels& m) {
     update(blockOutId(b.id), b.out);
     update(blockOutId(b.id, Channel::left), b.outLR[0]);
     update(blockOutId(b.id, Channel::right), b.outLR[1]);
-    if (b.muted ? muted_.insert(b.id).second : muted_.erase(b.id) > 0)
-      listeners.call([&](Listener& l) { l.meterChanged(blockMutedId(b.id)); });
+    const bool flipped = b.muted ? muted_.insert(b.id).second : muted_.erase(b.id) > 0;
+    const bool over = std::isfinite(b.inputOver) && b.inputOver > 0;
+    if (over)
+      inputOver_[b.id] = {b.inputOver, b.inputCapped};
+    else
+      inputOver_.erase(b.id);
+    if (flipped || over) listeners.call([&](Listener& l) { l.meterChanged(blockNoticeId(b.id)); });
   }
   applyCpu(m.cpu);
   applyCorrelation(m.correlation);

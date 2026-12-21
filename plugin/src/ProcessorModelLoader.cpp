@@ -2091,6 +2091,7 @@ void TONE3000Processor::applyPreparedModelToChainBlock(ChainBlock& block, ChainB
 
     block.inputCap.prepare(chainSampleRate());
     block.outputGuard.prepare(chainSampleRate());
+    block.inputOver.store(1.0f);  // the old model's
     block.namNormalizationSmoother.reset(chainSampleRate(), 0.05f);
     block.namNormalizationSmoother.setCurrentAndTargetValue(1.0f);
     block.loaded = true;

@@ -23,8 +23,15 @@ identical. Snapshot captures never pass through them.
 - **Unusable values** (not finite, or above +120 dBFS) are replaced by silence
   in both stages even with the settings off. They would stay in every filter
   downstream for good.
-- **Notice:** while the guard mutes a block, `getMeterLevels` reports it as
-  `muted`; the card and tile show `GuardNotice` until 2 s after.
+- **Notice:** neither stage works silently (`GuardNotice`, on the card and the
+  tile; red wins over amber; both stay 2 s after their cause):
+  - amber, input over 0 dBFS at the cap: "Input too loud: being compressed.
+    Turn down In." with the dB taken off, or "may burst" with the cap off. On
+    the tile, "Input hot".
+  - red, the guard is muting the block.
+
+  `getMeterLevels` carries them per block as `inputOver` (dB, the largest since
+  the last poll), `inputCapped` and `muted`.
 
 ## Why turn down instead of clipping
 

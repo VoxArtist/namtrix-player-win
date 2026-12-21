@@ -65,6 +65,7 @@
 #include "views/gallery/GalleryLane.h"
 #include "views/modals/UpdateNotice.h"
 #include "views/modals/ConnectionModal.h"
+#include "widgets/GuardNotice.h"
 #include "widgets/AccessibleGroup.h"
 #include "widgets/RichTextView.h"
 #include "widgets/ChromeIconButton.h"
@@ -4849,7 +4850,7 @@ struct IrImageTests : juce::UnitTest {
     beginTest("a block's output level parses per channel, or as one value for both");
     {
       const auto levels = MeterLevels::parse(juce::JSON::parse(
-          R"({"blocks": {"a": {"in": -20, "out": -6, "outLR": [-6, -12], "muted": true}, "b": {"in": -20, "out": -9}}})"));
+          R"({"blocks": {"a": {"in": -20, "out": -6, "outLR": [-6, -12], "muted": true, "inputOver": 4, "inputCapped": false}, "b": {"in": -20, "out": -9}}})"));
       expectEquals(static_cast<int>(levels.blocks.size()), 2);
       if (levels.blocks.size() != 2) return;
       expectEquals(levels.blocks[0].outLR[0], -6.0f);
@@ -4858,6 +4859,9 @@ struct IrImageTests : juce::UnitTest {
       expectEquals(levels.blocks[1].outLR[1], -9.0f);
       expect(levels.blocks[0].muted);
       expect(!levels.blocks[1].muted);
+      expectEquals(levels.blocks[0].inputOver, 4.0f);
+      expect(!levels.blocks[0].inputCapped);
+      expectEquals(levels.blocks[1].inputOver, 0.0f);
     }
 
     beginTest("a NAM block has no stereo/mono button");
@@ -6598,6 +6602,106 @@ struct KeyboardPathsTests : juce::UnitTest {
     }
   }
 };
+
+// The input cap's warning and the output guard's mute, on the card and the tile.
+struct GuardNoticeTests : juce::UnitTest {
+  GuardNoticeTests() : juce::UnitTest("Guard notice", "ui") {}
+
+  void runTest() override {
+    using State = GuardNotice::State;
+    auto* levels = new juce::DynamicObject();
+    auto* blocks = new juce::DynamicObject();
+    blocks->setProperty("blk-1", juce::var(levels));
+    auto* meters = new juce::DynamicObject();
+    meters->setProperty("blocks", juce::var(blocks));
+    auto* scenario = new juce::DynamicObject();
+    scenario->setProperty("meters", juce::var(meters));
+    MockBackend backend{juce::var(scenario)};
+    UiClock clock;
+    MeterStore store(backend, clock);
+    GuardNotice card(store, "blk-1", GuardNotice::Form::sentence), tile(store, "blk-1", GuardNotice::Form::mark);
+    card.setArea({0, 0, 600, GuardNotice::kHeight});
+    tile.setArea({0, 0, 200, GuardNotice::kHeight});
+    const auto wait = [](int ms) { juce::MessageManager::getInstance()->runDispatchLoopUntil(ms); };
+    const auto over = [&](double db, bool capped) {
+      levels->setProperty("inputOver", db);
+      levels->setProperty("inputCapped", capped);
+    };
+
+    beginTest("normal playing shows nothing");
+    wait(200);
+    expect(card.state() == State::none && !card.isVisible());
+    expect(tile.state() == State::none && !tile.isVisible());
+
+    beginTest("the cap turning the input down says so, with the dB");
+    over(4.2, true);
+    wait(200);
+    expect(card.isVisible() && tile.isVisible());
+    expectEquals(card.text(), juce::String("Input too loud: being compressed. Turn down In.  -4 dB"));
+    expectEquals(tile.text(), juce::String("Input hot"));
+    expectEquals(card.getHelpText(),
+                 juce::String("If In is already low, turn down the global Input or the block before this one."));
+
+    beginTest("the reading rises at once and never says -0 dB");
+    over(12, true);
+    wait(100);
+    expect(card.text().endsWith("-12 dB"));
+    expect(GuardNotice::sentence(State::compressed, 0.02f).endsWith("-0.1 dB"));
+    expect(GuardNotice::sentence(State::compressed, 0.97f).endsWith("-1 dB"));
+
+    beginTest("with the cap off it warns of a burst instead");
+    over(4, false);
+    wait(100);
+    expectEquals(card.text(), juce::String("Input too loud: may burst. Turn down In."));
+    expectEquals(tile.text(), juce::String("Input hot"));
+
+    beginTest("a mute outranks the input warning");
+    levels->setProperty("muted", true);
+    wait(100);
+    expectEquals(card.text(), juce::String("Muted: too loud. Turn down In or Gain."));
+    expectEquals(tile.text(), juce::String("Muted: too loud"));
+
+    beginTest("both stay about two seconds, then go");
+    levels->setProperty("muted", false);
+    over(0, true);
+    wait(1500);
+    expect(card.state() == State::muted && card.isVisible());
+    wait(900);
+    expect(card.state() == State::none && !card.isVisible() && !tile.isVisible());
+
+    beginTest("a peak from while the editor was away is not reported");
+    {
+      bool shown = false;
+      clock.visible = [&shown] { return shown; };
+      wait(1300);
+      over(9, true);
+      // The backend hands a peak over once; the poll that takes it is the
+      // first after the pause.
+      struct TakeOnce : MeterStore::Listener {
+        explicit TakeOnce(std::function<void()> f) : taken(std::move(f)) {}
+        void cpuChanged() override { taken(); }
+        void meterChanged(const juce::String&) override { taken(); }
+        std::function<void()> taken;
+      } once([&] { over(0, true); });
+      levels->setProperty("in", -3);  // so the first poll reports something
+      store.addListener(&once);
+      shown = true;
+      clock.wake();
+      wait(400);
+      expect(card.state() == State::none);
+      store.removeListener(&once);
+      clock.visible = nullptr;
+    }
+
+    beginTest("a card too narrow for the sentence shows the mark");
+    over(4, true);
+    card.setArea({0, 0, 120, GuardNotice::kHeight});
+    wait(100);
+    expectEquals(card.text(), juce::String("Input hot"));
+    expect(card.getWidth() <= 120);
+  }
+};
+GuardNoticeTests guardNoticeTests;
 
 // Last, so the speech checks see every status message the suites above spoke.
 AccessibilitySettingsTests accessibilitySettingsTests;
