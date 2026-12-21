@@ -108,8 +108,8 @@ NAMTRIX Player $version
 ==============================
 
 A plugin and standalone app that plays Neural Amp Modeler (.nam) models,
-including parametric ones: models captured across an amp's controls, whose
-knobs work in the Player the way they do on the real amp.
+and parametric ones (.pnam, or older _parametric.nam files): models captured
+across an amp's controls, with knobs you can turn in the Player.
 
 Formats
   VST3, AU, Standalone
