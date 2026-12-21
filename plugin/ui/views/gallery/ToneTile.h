@@ -12,6 +12,7 @@
 #include "widgets/BlockLed.h"
 #include "widgets/ChromeIconButton.h"
 #include "widgets/EnergyGlow.h"
+#include "widgets/GuardNotice.h"
 #include "widgets/LoadingDots.h"
 #include "widgets/RetryLoadBadge.h"
 #include "widgets/ToneImage.h"
@@ -95,6 +96,7 @@ private:
   // the tile is a drop target.
   juce::Component ledSlot_;
   BlockLed led_;
+  GuardNotice guardNotice_;
   HoverWatcher hover_{*this};
 };
 

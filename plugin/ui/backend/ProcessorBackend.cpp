@@ -126,6 +126,7 @@ void ProcessorBackend::setNamSlimSizeDefault(double slimSize) {
   processor_.setNamSlimSizeDefault(slimSize);
 }
 void ProcessorBackend::setMultiCore(bool enabled) { processor_.setMultiCoreEnabled(enabled); }
+void ProcessorBackend::setOutputGuard(bool enabled) { processor_.setOutputGuardEnabled(enabled); }
 void ProcessorBackend::persistParamAsMachineDefault(const juce::String& id) {
   processor_.persistParameterAsMachineDefault(id);
 }

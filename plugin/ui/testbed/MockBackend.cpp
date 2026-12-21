@@ -64,6 +64,7 @@ constexpr ToggleDefault kToggles[] = {
     {"gateEnabled", true},             {"toneEqEnabled", true},
     {"pitchEnabled", false},           {"pitchStep", true},
     {"calibrateInput", false},         {"osEnabled", false},
+    {"parametricInputCap", true},
 };
 
 }  // namespace
@@ -379,6 +380,11 @@ bool MockBackend::moveBlockToChain(const std::string& blockId, const juce::Strin
 
 void MockBackend::setMultiCore(bool enabled) {
   chain_.getDynamicObject()->setProperty("multiCore", enabled);
+  bumpChain();
+}
+
+void MockBackend::setOutputGuard(bool enabled) {
+  chain_.getDynamicObject()->setProperty("outputGuard", enabled);
   bumpChain();
 }
 

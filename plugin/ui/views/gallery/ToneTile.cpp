@@ -27,7 +27,8 @@ ToneTile::ToneTile(Services& services, const ChainItem& block, int size)
       swap_(Icon::ArrowLeftRight, ChromeIconButton::Tone::plain, help::Key::swapTone),
       remove_(Icon::Trash2, ChromeIconButton::Tone::plain, help::Key::removeBlock),
       glow_(services.meters, MeterStore::blockOutId(block.blockId)),
-      led_(services.meters, MeterStore::blockOutId(block.blockId)) {
+      led_(services.meters, MeterStore::blockOutId(block.blockId)),
+      guardNotice_(services.meters, block.blockId) {
   image_.setCornerRadius(gallery::kTileCorner);
   image_.setGlow(glow_.glow());
   glow_.onChange = [this] { image_.setGlow(glow_.glow()); };
@@ -42,6 +43,7 @@ ToneTile::ToneTile(Services& services, const ChainItem& block, int size)
   swap_.onClick = [this] { if (onSwap) onSwap(blockId()); };
   remove_.onClick = [this] { this->services().chain.removeBlock(blockId()); };
 
+  addChildComponent(guardNotice_);
   addAndMakeVisible(ledSlot_);
   ledSlot_.addChildComponent(led_);
   ledSlot_.setSize(BlockLed::kSize, BlockLed::kSize);
@@ -144,6 +146,10 @@ void ToneTile::resized() {
   swap_.setBounds(remove_.getX() - kChromeGap - theme::kIconBoxSize, y, theme::kIconBoxSize,
                   theme::kIconBoxSize);
 
+  // Along the bottom, clear of the clip light.
+  const int noticeRoom = getWidth() - 3 * kLedInset - BlockLed::kSize;
+  guardNotice_.setBounds(kLedInset, getHeight() - kLedInset - GuardNotice::kHeight,
+                         std::min(GuardNotice::shortWidth(), noticeRoom), GuardNotice::kHeight);
   ledSlot_.setTopLeftPosition(getWidth() - kLedInset - BlockLed::kSize,
                               getHeight() - kLedInset - BlockLed::kSize);
 }

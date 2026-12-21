@@ -66,7 +66,7 @@ private:
   ToggleRow normalize_;
   TipRow normalizeTip_;
 
-  ParamBinding calibrateParam_, dbuParam_, osEnabledParam_, osFactorParam_;
+  ParamBinding calibrateParam_, dbuParam_, osEnabledParam_, osFactorParam_, inputCapParam_;
   ToggleRow calibration_;
   std::unique_ptr<DbuField> dbu_;
   Paragraph calibrationHelp_;
@@ -75,6 +75,8 @@ private:
   ToggleRow oversampling_;
   FormLabel rateLabel_;
   SelectField osRate_{"Oversampling rate"};
+  ToggleRow inputCap_, outputGuard_;
+  Paragraph outputGuardWarning_;
   ToggleRow multiCore_;
 
   FieldRow midi_;

@@ -167,6 +167,7 @@ void TONE3000Processor::resolveParamRefs() {
   paramRefs.toneEqEnabled = get("toneEqEnabled");
   paramRefs.targetLoudness = get("targetLoudness");
   paramRefs.calibrateInput = get("calibrateInput");
+  paramRefs.parametricInputCap = get("parametricInputCap");
   paramRefs.inputCalibrationLevel = get("inputCalibrationLevel");
   paramRefs.osEnabled = get("osEnabled");
   paramRefs.osFactor = get("osFactor");
@@ -381,6 +382,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout TONE3000Processor::createPar
   // Dry/wet Mix: the same linear blend as a block's Mix (0 = dry, 1 = the
   // pure shift, the default), so the dry signal can be mixed back in.
   layout.add(normParam("pitchMix", 44, 1.0f));
+
+  // NAMTRIX: input cap for parametric models (Plugin Settings; see
+  // ParametricGuard.h). Saved with the project because it changes the sound
+  // of a pushed input. Its twin, the output guard, is a machine setting.
+  layout.add(std::make_unique<juce::AudioParameterBool>(
+      juce::ParameterID{"parametricInputCap", 45}, "parametricInputCap", true,
+      juce::AudioParameterBoolAttributes().withAutomatable(false)));
 
   return layout;
 }
@@ -688,6 +696,8 @@ void TONE3000Processor::prepareBlockForChainRate(ChainBlock& block) {
   const double chainRate = chainSampleRate();
   block.eq.prepare(chainRate);
   block.spectrum.prepare(chainRate);
+  block.inputCap.prepare(chainRate);
+  block.outputGuard.prepare(chainRate);
 }
 
 // See the declaration. Every lane is scanned regardless of stereo mode:
@@ -1188,6 +1198,7 @@ void TONE3000Processor::updateCachedParameters() {
 
   auto loadBool = [](const std::atomic<float>* param) { return param->load() > 0.5f; };
   cacheCalibrateInput = loadBool(paramRefs.calibrateInput);
+  cacheParametricInputCap = loadBool(paramRefs.parametricInputCap);
   cacheGateEnabled = loadBool(paramRefs.gateEnabled);
   cacheToneEqEnabled = loadBool(paramRefs.toneEqEnabled);
   cacheSpreadEnabled = loadBool(paramRefs.spreadEnabled);
@@ -1266,6 +1277,7 @@ void TONE3000Processor::processLane(ChainSide side, juce::AudioBuffer<float>& bu
       block->inputMeterDb.store(-60.0f);
       block->outputMeterDbL.store(-60.0f);
       block->outputMeterDbR.store(-60.0f);
+      block->guardMuting.store(false);
       if (block->spectrum.isEnabled())
         block->spectrum.pushSamples(buffer.getReadPointer(0),
                                     numChannels > 1 ? buffer.getReadPointer(1) : nullptr,
@@ -1351,7 +1363,22 @@ void TONE3000Processor::processLane(ChainSide side, juce::AudioBuffer<float>& bu
         // this is the pool's supported one-deep nesting (two voices never
         // nest: they only run in mono chain mode, which has no lane fork).
         // Null = instances run serially on this thread.
+        // A parametric model gets its two safety stages around it: the input
+        // cap on the channels its voices read, the output guard on all of
+        // them (see ParametricGuard.h). The guard runs before the gain below
+        // so its limit is the model's own level, whatever the loudness target.
+        const bool parametric = block->namEngine->isParametric();
+        if (parametric) {
+          const bool twoVoices = rtNamVoices == NamEngine::Voices::Two &&
+                                 block->namEngine->getVoiceCount() > 1 && numChannels > 1;
+          block->inputCap.process(buffer.getArrayOfWritePointers(), twoVoices ? 2 : 1, numSamples,
+                                  cacheParametricInputCap);
+        }
         block->namEngine->process(buffer, rtPhasePool, rtNamVoices);
+        if (parametric)
+          block->outputGuard.process(buffer.getArrayOfWritePointers(), numChannels, numSamples,
+                                     outputGuardEnabled.load(std::memory_order_relaxed));
+        block->guardMuting.store(parametric && block->outputGuard.isMuting());
 
         // Post-model gain: calibrated hand-off OR loudness normalization,
         // never both; they have contradictory goals (reproduce the capture

@@ -27,6 +27,7 @@
 #include "model/Tone.h"
 #include "services/ParamBinding.h"
 #include "services/Services.h"
+#include "widgets/GuardNotice.h"
 #include "widgets/BusyOverlay.h"
 #include "widgets/ChromeIconButton.h"
 #include "widgets/ChromeTextButton.h"
@@ -136,6 +137,7 @@ private:
   std::unique_ptr<SegmentedText> size_;
   int sizeSignature_ = -1;
   std::unique_ptr<Indicator> calibration_;
+  GuardNotice guardNotice_;
   a11y::AccessibleGroup eqPill_{"EQ"};
   ChromeIconButton eqPower_{Icon::Power, ChromeIconButton::Tone::power, help::Key::eqPower};
   DimGroup preGroup_;

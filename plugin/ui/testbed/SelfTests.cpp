@@ -4849,13 +4849,15 @@ struct IrImageTests : juce::UnitTest {
     beginTest("a block's output level parses per channel, or as one value for both");
     {
       const auto levels = MeterLevels::parse(juce::JSON::parse(
-          R"({"blocks": {"a": {"in": -20, "out": -6, "outLR": [-6, -12]}, "b": {"in": -20, "out": -9}}})"));
+          R"({"blocks": {"a": {"in": -20, "out": -6, "outLR": [-6, -12], "muted": true}, "b": {"in": -20, "out": -9}}})"));
       expectEquals(static_cast<int>(levels.blocks.size()), 2);
       if (levels.blocks.size() != 2) return;
       expectEquals(levels.blocks[0].outLR[0], -6.0f);
       expectEquals(levels.blocks[0].outLR[1], -12.0f);
       expectEquals(levels.blocks[1].outLR[0], -9.0f);
       expectEquals(levels.blocks[1].outLR[1], -9.0f);
+      expect(levels.blocks[0].muted);
+      expect(!levels.blocks[1].muted);
     }
 
     beginTest("a NAM block has no stereo/mono button");

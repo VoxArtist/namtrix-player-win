@@ -2089,6 +2089,8 @@ void TONE3000Processor::applyPreparedModelToChainBlock(ChainBlock& block, ChainB
                                ? block.namEngine->getParamValues()
                                : std::vector<float>{};
 
+    block.inputCap.prepare(chainSampleRate());
+    block.outputGuard.prepare(chainSampleRate());
     block.namNormalizationSmoother.reset(chainSampleRate(), 0.05f);
     block.namNormalizationSmoother.setCurrentAndTargetValue(1.0f);
     block.loaded = true;

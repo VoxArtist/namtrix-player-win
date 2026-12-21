@@ -13,6 +13,7 @@
 #include "ChainOversampler.h"
 #include "IrTail.h"
 #include "NamEngine.h"
+#include "ParametricGuard.h"
 
 // Chain block types
 enum class ChainBlockType { NAM, IR, INSERT };
@@ -252,6 +253,13 @@ struct ChainBlock {
   // NAM-specific processing (runs at the chain rate; see ChainDomain.h)
   std::unique_ptr<NamEngine> namEngine;
   juce::LinearSmoothedValue<float> namNormalizationSmoother;
+
+  // Safety stages around a parametric model (see ParametricGuard.h). Inert
+  // for snapshot captures. `guardMuting` is the audio thread telling the UI
+  // that the output guard is holding this block silent.
+  ParametricInputCap inputCap;
+  ParametricOutputGuard outputGuard;
+  std::atomic<bool> guardMuting{false};
 
   // IR-specific processing.
   // convolverMono: IR channel 0 loaded with Stereo::no; applies the same (left) kernel to

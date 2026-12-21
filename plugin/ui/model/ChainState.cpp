@@ -219,6 +219,7 @@ ChainState ChainState::parse(const juce::var& v) {
   s.stereoIrActive = boolean(v, "stereoIrActive");
   s.namSlimSizeDefault = num(v, "namSlimSizeDefault", 0);
   s.multiCore = boolean(v, "multiCore", true);
+  s.outputGuard = boolean(v, "outputGuard", true);
   s.sampleRate = num(v, "sampleRate", 48000);
   s.chain = list<ChainItem>(v, "chain", parseItem);
   if (v["chainRight"].isArray())
@@ -308,6 +309,7 @@ MeterLevels MeterLevels::parse(const juce::var& v) {
               static_cast<float>(num(prop.value, "out", -60))};
       b.outLR[0] = b.outLR[1] = b.out;  // a payload without the pair
       pair(prop.value, "outLR", b.outLR);
+      b.muted = boolean(prop.value, "muted", false);
       m.blocks.push_back(std::move(b));
     }
   }

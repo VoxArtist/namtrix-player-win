@@ -158,6 +158,8 @@ const std::map<juce::String, Drive>& drives() {
       {"main-stereo-routing-menu",
        [](PluginRoot& root, MockBackend&) { clickByHelp(root, "Routing:"); wait(200); }},
       {"main-detail", [](PluginRoot&, MockBackend&) { wait(300); }},
+      {"main-detail-parametric-muted", [](PluginRoot&, MockBackend&) { wait(300); }},
+      {"main-tile-parametric-muted", [](PluginRoot&, MockBackend&) { wait(300); }},
       {"main-detail-stretched", [](PluginRoot&, MockBackend&) { wait(300); }},
       {"main-detail-local", [](PluginRoot&, MockBackend&) { wait(300); }},
       {"main-detail-local-matched", [](PluginRoot&, MockBackend&) { wait(300); }},
@@ -576,6 +578,11 @@ const std::map<juce::String, Drive>& drives() {
        [](PluginRoot& root, MockBackend&) {
          openSettings(root);
          scrollSettingsTo(root, "Calibration");
+       }},
+      {"settings-parametric-safety",
+       [](PluginRoot& root, MockBackend&) {
+         openSettings(root);
+         scrollSettingsTo(root, "Input Cap");
        }},
       {"settings-midi-empty",
        [](PluginRoot& root, MockBackend&) {

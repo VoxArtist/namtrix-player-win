@@ -183,6 +183,11 @@ void ChainStore::setMultiCore(bool enabled) {
   refresh();
 }
 
+void ChainStore::setOutputGuard(bool enabled) {
+  backend_.setOutputGuard(enabled);
+  refresh();
+}
+
 void ChainStore::setActiveSide(ChainSide side) {
   backend_.setActiveEditChain(toString(side));
   refresh();

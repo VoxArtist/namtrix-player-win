@@ -81,6 +81,8 @@ public:
   virtual void setActiveEditChain(const juce::String& side) = 0;
   virtual void setNamSlimSizeDefault(double slimSize) = 0;
   virtual void setMultiCore(bool enabled) = 0;
+  // The parametric output guard (see Processor.h, setOutputGuardEnabled).
+  virtual void setOutputGuard(bool enabled) = 0;
   // Store a Settings-page parameter's current value (calibration,
   // oversampling) as the machine-wide default new instances start from. The
   // parameter itself is set through ParamBinding as usual; this is the

@@ -71,6 +71,7 @@ public:
   bool setBlockIrStereo(const std::string& blockId, bool stereo);
   void setNamSlimSizeDefault(double slimSize);
   void setMultiCore(bool enabled);
+  void setOutputGuard(bool enabled);
   void setActiveSide(ChainSide side);
   bool swapChains();
   bool setBranch(ChainSide side, const std::string& afterBlockId);

@@ -405,6 +405,7 @@ target_sources(${PROJECT_NAME}
         src/ProcessorModelLoader.cpp
         include/ChainDomain.h
         include/NamEngine.h
+        include/ParametricGuard.h
         src/NamEngine.cpp
         include/TunerDetector.h
         src/TunerDetector.cpp

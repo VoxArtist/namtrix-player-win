@@ -121,6 +121,7 @@ BlockCard::BlockCard(Services& services, const ChainItem& block, bool namDownstr
       namDownstream_(namDownstream),
       calibrateInput_(services.backend, "calibrateInput"),
       spreadEnabled_(services.backend, "spreadEnabled"),
+      guardNotice_(services.meters, block.blockId),
       inMeter_(services.meters, MeterStore::blockInId(block.blockId), kRailMeterLength, /*vertical=*/true),
       outMeter_(services.meters, MeterStore::blockOutId(block.blockId), kRailMeterLength, /*vertical=*/true),
       outMeterR_(services.meters, MeterStore::blockOutId(block.blockId, MeterStore::Channel::right), kRailMeterLength,
@@ -175,6 +176,7 @@ void BlockCard::buildHeader() {
 
   calibration_ = std::make_unique<Indicator>();
   addChildComponent(*calibration_);
+  addChildComponent(guardNotice_);
 
   addAndMakeVisible(eqPill_);
   eqPill_.setInterceptsMouseClicks(false, true);
@@ -627,7 +629,10 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
     centreAt(*size_, x);
     x += size_->getWidth() + kHeaderGap;
   }
-  if (calibration_->isVisible()) centreAt(*calibration_, x);
+  if (calibration_->isVisible()) {
+    centreAt(*calibration_, x);
+    x += calibration_->getWidth() + kHeaderGap;
+  }
 
   // Right cluster, laid right to left; EQ stays rightmost in its pill so
   // opening grows left only.
@@ -656,6 +661,13 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
     eq_.setTopLeftPosition(0, 0);
   }
   eqPill_.repaint();
+
+  // The guard's notice takes the free middle of the header.
+  const int room = eqPill_.getX() - kHeaderGap / 2 - x;
+  const int noticeW = room >= GuardNotice::fullWidth() ? GuardNotice::fullWidth()
+                                                       : juce::jlimit(0, GuardNotice::shortWidth(), room);
+  guardNotice_.setSize(noticeW, GuardNotice::kHeight);
+  centreAt(guardNotice_, x);
 }
 
 void BlockCard::layoutToneBody(juce::Rectangle<int> body) {

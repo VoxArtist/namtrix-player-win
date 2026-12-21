@@ -228,6 +228,7 @@ struct ChainState {
   bool stereoIrActive = false;
   double namSlimSizeDefault = 0;
   bool multiCore = true;
+  bool outputGuard = true;
   double sampleRate = 48000;
   std::vector<ChainItem> chain;
   std::optional<std::vector<ChainItem>> chainRight;
@@ -286,6 +287,7 @@ struct MeterLevels {
     std::string id;
     float in = -60, out = -60;
     float outLR[2] = {-60, -60};  // `out` per channel
+    bool muted = false;           // the output guard is holding it silent
   };
   std::vector<Block> blocks;
   float cpu = 0;

@@ -357,6 +357,12 @@ public:
   // scheduling path must not touch the user's machine-wide preference).
   void setMultiCoreEnabled(bool enabled, bool persist = true);
 
+  // The parametric output guard (see ParametricGuard.h), on by default. Per
+  // machine like multi-core, never with presets/sessions: it protects this
+  // user's speakers, so nobody else's project may switch it off.
+  bool getOutputGuardEnabled() const { return outputGuardEnabled.load(); }
+  void setOutputGuardEnabled(bool enabled, bool persist = true);
+
   // Machine-wide defaults for the Plugin Settings parameters that describe
   // the workstation rather than the tone: input calibration (on/off, dBu
   // level) and oversampling (on/off, factor). They stay host parameters, so
@@ -1435,6 +1441,8 @@ private:
   RtWorkerPool rtWorkerPool;
   static bool readPersistedMultiCoreEnabled();
   std::atomic<bool> multiCoreEnabled{readPersistedMultiCoreEnabled()};
+  static bool readPersistedOutputGuardEnabled();
+  std::atomic<bool> outputGuardEnabled{readPersistedOutputGuardEnabled()};
   // Hosts hand the device's os_workgroup here (AU/Standalone on macOS);
   // forward it so the workers get scheduled with the audio deadline.
   void audioWorkgroupContextChanged(const juce::AudioWorkgroup& workgroup) override {
@@ -1519,6 +1527,7 @@ private:
     std::atomic<float>* toneEqEnabled = nullptr;
     std::atomic<float>* targetLoudness = nullptr;
     std::atomic<float>* calibrateInput = nullptr;
+    std::atomic<float>* parametricInputCap = nullptr;
     std::atomic<float>* inputCalibrationLevel = nullptr;
     std::atomic<float>* osEnabled = nullptr;
     std::atomic<float>* osFactor = nullptr;
@@ -1612,6 +1621,7 @@ private:
   bool cacheToneEqEnabled = true;
   float cacheTargetLoudness = -18.0f;
   bool cacheCalibrateInput = false;
+  bool cacheParametricInputCap = true;
   float cacheInputCalibrationLevel = 12.0f;
   bool cachePitchEnabled = false;
   PitchShift::Params cachePitch;

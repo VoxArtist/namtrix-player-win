@@ -18,13 +18,15 @@
 namespace {
 
 constexpr auto kMultiCoreKey = "multiCore";
+constexpr auto kOutputGuardKey = "parametricOutputGuard";
 constexpr auto kNamSlimSizeDefaultKey = "namSlimSizeDefault";
 
 // Plugin Settings parameters that double as machine-wide defaults (see
 // Processor.h, isMachineDefaultParameter). Each is stored under its
 // parameter id.
 constexpr const char* kMachineDefaultParameterIds[] = {"calibrateInput", "inputCalibrationLevel",
-                                                       "osEnabled", "osFactor"};
+                                                       "osEnabled", "osFactor",
+                                                       "parametricInputCap"};
 
 // Process-wide test switch for the constructor's seeding (see
 // disableMachineDefaultParametersForTesting).
@@ -85,6 +87,10 @@ bool TONE3000Processor::readPersistedMultiCoreEnabled() {
   return juce::PropertiesFile(userSettingsOptions()).getBoolValue(kMultiCoreKey, true);
 }
 
+bool TONE3000Processor::readPersistedOutputGuardEnabled() {
+  return juce::PropertiesFile(userSettingsOptions()).getBoolValue(kOutputGuardKey, true);
+}
+
 double TONE3000Processor::readPersistedNamSlimSizeDefault() {
   // 0.0 = lite, the shipped default (see ChainBlock::namSlimSize).
   return juce::jlimit(
@@ -109,6 +115,25 @@ void TONE3000Processor::setMultiCoreEnabled(bool enabled, bool persist) {
                            (enabled ? "enabled" : "disabled"));
   bumpChainRevision();
 }
+
+void TONE3000Processor::setOutputGuardEnabled(bool enabled, bool persist) {
+  if (outputGuardEnabled.load() == enabled)
+    return;
+
+  // No fade, no lock: the guard picks the flag up at the next callback and
+  // glides out of a mute by itself.
+  outputGuardEnabled.store(enabled);
+  if (persist) {
+    juce::PropertiesFile settings(userSettingsOptions());
+    settings.setValue(kOutputGuardKey, enabled);
+    saveSettingsOrLog(settings);
+  }
+
+  juce::Logger::writeToLog(juce::String("[Processor] Parametric output guard ") +
+                           (enabled ? "enabled" : "disabled"));
+  bumpChainRevision();
+}
+
 void TONE3000Processor::setNamSlimSizeDefault(double slimSize) {
   slimSize = juce::jlimit(0.0, 1.0, slimSize);
   if (namSlimSizeDefault.load() == slimSize)
@@ -393,6 +418,14 @@ void TONE3000Processor::setStateInformation(const void* data, int sizeInBytes) {
     juce::Logger::writeToLog("[Restore] Renamed " + juce::String(renamed) + " legacy parameter ids");
 
   if (parameterState.isValid()) {
+    // A project saved before the input cap existed opens with it on, whatever
+    // this machine's default for new instances is.
+    if (!parameterState.getChildWithProperty("id", "parametricInputCap").isValid()) {
+      juce::ValueTree cap("PARAM");
+      cap.setProperty("id", "parametricInputCap", nullptr);
+      cap.setProperty("value", 1.0f, nullptr);
+      parameterState.appendChild(cap, nullptr);
+    }
     parameters.replaceState(parameterState);
     DBG("Parameters restored from state");
   }

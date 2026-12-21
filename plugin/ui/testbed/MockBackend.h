@@ -75,6 +75,7 @@ public:
   void setActiveEditChain(const juce::String&) override {}
   void setNamSlimSizeDefault(double slimSize) override;
   void setMultiCore(bool enabled) override;
+  void setOutputGuard(bool enabled) override;
   // Recorded so self-tests can check which Settings-page edits were stored
   // as machine defaults.
   void persistParamAsMachineDefault(const juce::String& id) override { machineDefaults_.push_back(id); }

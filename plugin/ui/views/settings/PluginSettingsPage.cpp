@@ -112,6 +112,7 @@ PluginSettingsPage::PluginSettingsPage(Services& services)
       dbuParam_(services.backend, "inputCalibrationLevel"),
       osEnabledParam_(services.backend, "osEnabled"),
       osFactorParam_(services.backend, "osFactor"),
+      inputCapParam_(services.backend, "parametricInputCap"),
       calibration_("Calibration",
                    "Matches your input level to the capture's original recording level, for accurate gain staging."),
       dbu_(std::make_unique<DbuField>(dbuParam_, [this] { rememberMachineDefault(dbuParam_); })),
@@ -126,6 +127,11 @@ PluginSettingsPage::PluginSettingsPage(Services& services)
                           "level between them."),
       oversampling_("Oversampling", "Reduces aliasing. Higher rates improve quality but use more CPU."),
       rateLabel_("Rate", form::kBodyPx, false, theme::kMuted),
+      inputCap_("Input Cap",
+                "Keeps very loud input within what parametric amps were trained on. Can change the sound when you push "
+                "the input."),
+      outputGuard_("Output Guard", "Briefly mutes a parametric amp if it bursts into loud noise."),
+      outputGuardWarning_("Loud bursts can reach your speakers.", form::kBodyPx, theme::kWhite),
       multiCore_("Multi-Core Processing",
                  "Spreads the work across CPU cores for more headroom: stereo chains process in parallel, and "
                  "oversampled NAM models split across cores. Doesn't change the sound."),
@@ -199,6 +205,14 @@ PluginSettingsPage::PluginSettingsPage(Services& services)
   oversampling_.onChange = [this](bool on) { setAndRemember(osEnabledParam_, on ? 1.0f : 0.0f); };
   add(processing_, oversampling_);
 
+  // Parametric safety. The cap travels with the project, the guard stays
+  // with this computer.
+  inputCap_.onChange = [this](bool on) { setAndRemember(inputCapParam_, on ? 1.0f : 0.0f); };
+  add(processing_, inputCap_);
+  outputGuard_.content().add(outputGuardWarning_);
+  outputGuard_.onChange = [this](bool on) { services_.chain.setOutputGuard(on); };
+  add(processing_, outputGuard_);
+
   // Multi-core.
   multiCore_.onChange = [this](bool on) { services_.chain.setMultiCore(on); };
   add(processing_, multiCore_);
@@ -251,7 +265,7 @@ PluginSettingsPage::PluginSettingsPage(Services& services)
   a11y::makeGroup(footer_, "Updates");
   add(footer_);
 
-  for (auto* p : {&calibrateParam_, &dbuParam_, &osEnabledParam_, &osFactorParam_})
+  for (auto* p : {&calibrateParam_, &dbuParam_, &osEnabledParam_, &osFactorParam_, &inputCapParam_})
     p->onChange = [this] { syncParams(); };
   services_.prefs.addListener(this);
   services_.chain.addListener(this);
@@ -304,6 +318,7 @@ void PluginSettingsPage::syncParams() {
   calibration_.setValue(calibrate);
   calibration_.setExpanded(calibrate);
   dbu_->sync();
+  inputCap_.setValue(inputCapParam_.boolValue());
   const bool os = osEnabledParam_.boolValue();
   oversampling_.setValue(os);
   oversampling_.setExpanded(os);
@@ -315,6 +330,8 @@ void PluginSettingsPage::chainChanged(const ChainState& state) {
   const bool full = isSlimSizeFull(state.namSlimSizeDefault);
   lite_.setSelected(!full);
   full_.setSelected(full);
+  outputGuard_.setValue(state.outputGuard);
+  outputGuard_.setExpanded(!state.outputGuard);
   multiCore_.setValue(state.multiCore);
 }
 

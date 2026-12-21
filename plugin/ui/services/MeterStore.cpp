@@ -42,6 +42,10 @@ juce::String MeterStore::blockOutId(const std::string& blockId, Channel channel)
   return withChannel("block:" + juce::String(blockId) + ":out", channel);
 }
 
+juce::String MeterStore::blockMutedId(const std::string& blockId) {
+  return "block:" + juce::String(blockId) + ":muted";
+}
+
 MeterStore::MeterStore(Backend& backend, UiClock& clock) : backend_(backend), clock_(clock) {}
 MeterStore::~MeterStore() { clock_.removeListener(this); }
 
@@ -87,6 +91,8 @@ void MeterStore::apply(const MeterLevels& m) {
     update(blockOutId(b.id), b.out);
     update(blockOutId(b.id, Channel::left), b.outLR[0]);
     update(blockOutId(b.id, Channel::right), b.outLR[1]);
+    if (b.muted ? muted_.insert(b.id).second : muted_.erase(b.id) > 0)
+      listeners.call([&](Listener& l) { l.meterChanged(blockMutedId(b.id)); });
   }
   applyCpu(m.cpu);
   applyCorrelation(m.correlation);
