@@ -5735,6 +5735,63 @@ KnobWheelTests knobWheelTests;
 UiPrefsTests uiPrefsTests;
 Tone3000ClientTests tone3000ClientTests;
 Tone3000SessionTests tone3000SessionTests;
+
+// A file is a catalog tone only when the catalog has a model with exactly its
+// content (findToneByContent).
+struct ContentLookupTests : juce::UnitTest {
+  ContentLookupTests() : juce::UnitTest("Content lookup", "ui") {}
+
+  void runTest() override {
+    const auto fixtures = Fixtures::load(fixturesDir().getChildFile("scenarios.json"));
+    const auto* scenario = fixtures.find("main-stereo");
+    if (scenario == nullptr) {
+      expect(false, "main-stereo scenario missing");
+      return;
+    }
+    MockBackend backend(scenario->data);
+    UiPrefs prefs;
+    prefs.setJson(UiPrefs::kTokens, Tokens{"A1", "R1", juce::Time::currentTimeMillis() + 3'600'000}.toVar());
+    ScriptedHttp http;
+    juce::String rows;
+    http.answer = [&](const HttpRequest& r) {
+      const auto path = r.url.toString(false);
+      if (path.contains("/models/lookup")) return jsonResponse(200, R"({"data":[)" + rows + "]}");
+      if (path.endsWith("/tones/71853"))
+        return jsonResponse(200, R"({"id":71853,"title":"GNRTR Marshall 1987x reissue","format":"nam"})");
+      return jsonResponse(200, R"({"id":7,"username":"ada"})");
+    };
+    Tone3000Session::Config config;
+    config.apiOrigin = "https://api.test";
+    config.publishableKey = "pk_test";
+    Tone3000Session session(backend, prefs, http, config);
+    const juce::String mine = "nam-content-v1:60ded39b";
+    const auto find = [&] {
+      std::optional<Tone> found;
+      bool answered = false;
+      session.findToneByContent(mine, [&](Result<std::optional<Tone>> r) {
+        answered = static_cast<bool>(r);
+        if (r) found = *r;
+      });
+      expect(answered);
+      return found;
+    };
+
+    beginTest("a row for some other content is not this file");
+    rows = R"({"id":5,"tone_id":71853,"content_hash":"nam-content-v1:aaaa"})";
+    expect(!find().has_value());
+    rows = R"({"id":5,"tone_id":71853})";  // no hash given
+    expect(!find().has_value());
+    rows = {};
+    expect(!find().has_value());
+
+    beginTest("the row with exactly this content is, wherever it is in the reply");
+    rows = R"({"id":4,"tone_id":9,"content_hash":"nam-content-v1:aaaa"},)"
+           R"({"id":5,"tone_id":71853,"content_hash":"nam-content-v1:60ded39b"})";
+    const auto found = find();
+    expect(found.has_value() && found->id == 71853);
+  }
+};
+ContentLookupTests contentLookupTests;
 DeviceOnlySignInTests deviceOnlySignInTests;
 ToneModelTests toneModelTests;
 ToneQueryTests toneQueryTests;

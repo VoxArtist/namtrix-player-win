@@ -126,6 +126,8 @@ void ToneIdentity::learnPack(const Tone& tone) {
       if (hash.isEmpty()) continue;
       auto& answer = answers_[hash];
       if (answer.state == Answer::State::known) continue;  // an answer of its own stands
+      juce::Logger::writeToLog("Tone pack " + juce::String(tone.id) + " lists " + hash + ": " +
+                               juce::JSON::toString(model.raw, true));
       answer.state = Answer::State::known;
       answer.tone = tone;
       learned.insert(hash);
